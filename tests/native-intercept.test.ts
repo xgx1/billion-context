@@ -205,17 +205,26 @@ test("install: leaves non-model URLs untouched", async () => {
     assert.deepEqual(sink, ["https://registry.npmjs.org/billion-context", "http://127.0.0.1:40001/__bili/plugin/manifest"]);
 });
 
-test("install: non-model-API URLs fire onUnroutedModelUrl so direct sends are visible (#1290)", async () => {
+test("install: a remote custom wire with a body fires onUnroutedModelUrl so direct sends are visible (#1290)", async () => {
     const unrouted: string[] = [];
     const state: NativeInterceptState = {
         origin: "http://127.0.0.1:40001",
         ready: Promise.resolve("http://127.0.0.1:40001"),
         onUnroutedModelUrl: (u) => { unrouted.push(u); },
     };
+    // Wire-sized body: below the compression floor nothing is reported.
+    const body = JSON.stringify({ prompt: "hi", pad: "x".repeat(2048) });
     const { sink } = await withPatch(state, async (fetch) => {
         // A third-party plugin's custom wire (commandcode's Go plan) — not a
-        // recognized model endpoint, so it goes direct AND is reported.
-        await fetch("https://api.commandcode.example/alpha/generate");
+        // recognized model endpoint, so it goes direct AND is reported. It has
+        // to be a remote POST carrying a body: a loopback probe or a bodyless
+        // GET could never have been compressed, and reporting those is the
+        // noise #2029 removed (2026-10-23: four lines per dsh restart, all
+        // 127.0.0.1 MCP-health/openviking calls).
+        await fetch("https://api.commandcode.example/alpha/generate", { method: "POST", body });
+        await fetch("https://api.commandcode.example/alpha/generate", { method: "POST", body });
+        // Loopback, bodyless, and GET requests stay silent.
+        await fetch("http://127.0.0.1:1933/api/v1/sessions/x/commit", { method: "POST", body });
         await fetch("https://api.commandcode.example/alpha/generate");
         // A real model endpoint — routed, never reported as unrouted.
         await fetch("http://127.0.0.1:8199/v1/messages");
@@ -225,7 +234,7 @@ test("install: non-model-API URLs fire onUnroutedModelUrl so direct sends are vi
     });
     assert.ok(sink.includes("https://api.commandcode.example/alpha/generate"), "custom wire sent direct");
     assert.ok(sink.includes("http://127.0.0.1:40001/bili/http://127.0.0.1:8199/v1/messages"), "model endpoint routed");
-    assert.equal(unrouted.length, 2, "hook fires per unrouted request (host dedups)");
+    assert.equal(unrouted.length, 2, "hook fires for each reported unrouted request (host dedups)");
     for (const u of unrouted) assert.ok(u.endsWith("/alpha/generate"), `unexpected unrouted: ${u}`);
 });
 
@@ -817,4 +826,52 @@ test("#1365 observeRoutedOrigin: pre-set evidence skips the window; expiry clean
         if (saved === undefined) delete process.env.BILI_ATTACH_EVIDENCE_GRACE_MS;
         else process.env.BILI_ATTACH_EVIDENCE_GRACE_MS = saved;
     }
+});
+
+// 2026-10-23: 自定义 wire 端点。默认只认 MODEL_API_SUFFIX 的形状，用户的专有路径
+// （/api/llm/generate 之类）永远进不了代理、也就永远压不了。BILI_EXTRA_MODEL_PATHS
+// 让运维显式声明；模块加载时读取，所以这里用子进程验证真实生效路径。
+test("isModelApiUrl: BILI_EXTRA_MODEL_PATHS makes a custom wire routable", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const script = [
+        'import { isModelApiUrl } from "./src/agent/native-intercept.ts";',
+        'const out = {',
+        '  custom: isModelApiUrl("https://models.example.com/api/llm/generate"),',
+        '  other: isModelApiUrl("https://models.example.com/api/other/thing"),',
+        '  known: isModelApiUrl("https://models.example.com/v1/chat/completions"),',
+        '};',
+        'process.stdout.write(JSON.stringify(out));',
+    ].join("\n");
+    const run = (extra: string): { custom: boolean; other: boolean; known: boolean } =>
+        JSON.parse(execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+            cwd: process.cwd(),
+            env: { ...process.env, BILI_EXTRA_MODEL_PATHS: extra },
+            encoding: "utf8",
+        })) as { custom: boolean; other: boolean; known: boolean };
+
+    const withExtra = run("/api/llm/");
+    assert.equal(withExtra.custom, true);
+    assert.equal(withExtra.other, false);
+    assert.equal(withExtra.known, true);
+
+    const withoutExtra = run("");
+    assert.equal(withoutExtra.custom, false);
+});
+
+test("shouldReportUnrouted: loopback and bodyless requests stay silent", async () => {
+    const { shouldReportUnrouted } = await import("../src/agent/native-intercept.ts");
+    const body = JSON.stringify({ hello: "world", pad: "x".repeat(2048) });
+    // dsh↔openviking memory calls and MCP health probes are loopback: no network, no gain.
+    assert.equal(shouldReportUnrouted("http://127.0.0.1:1933/api/v1/sessions/x/commit", { method: "POST", body }), false);
+    assert.equal(shouldReportUnrouted("http://localhost:9877/health", { method: "POST", body }), false);
+    // A remote POST with a body is exactly the case worth reporting.
+    assert.equal(shouldReportUnrouted("https://models.example.com/api/llm/generate", { method: "POST", body }), true);
+    // No body, or a GET, cannot be compressed anyway.
+    assert.equal(shouldReportUnrouted("https://models.example.com/api/llm/generate", { method: "POST" }), false);
+    assert.equal(shouldReportUnrouted("https://models.example.com/api/llm/generate", { method: "GET" }), false);
+    // A short handshake body (OAuth token exchange) is below the compression
+    // floor: bili would not shrink it even if the path were recognized.
+    assert.equal(shouldReportUnrouted("https://oauth2.googleapis.com/token", { method: "POST", body: "grant_type=x" }), false);
+    // A wire-sized body is reported; a stream body (unknown size) too.
+    assert.equal(shouldReportUnrouted("https://models.example.com/api/llm/generate", { method: "POST", body: "x".repeat(4096) }), true);
 });

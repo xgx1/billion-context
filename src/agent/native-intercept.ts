@@ -179,6 +179,30 @@ export function nativeInterceptInstalled(): boolean {
     return (globalThis as Record<PropertyKey, unknown>)[INTERCEPT_FLAG] === true;
 }
 
+/** Operator-declared custom-wire paths (2026-10-23). A deployment whose model
+ *  endpoint does not end in one of MODEL_API_SUFFIX's shapes used to be
+ *  uncompressible by construction: the client-side gate below never routed it,
+ *  and the proxy only sees `/bili/…` requests. `BILI_EXTRA_MODEL_PATHS` lists
+ *  comma-separated pathname substrings (case-insensitive) that count as model
+ *  endpoints, e.g. `BILI_EXTRA_MODEL_PATHS=/api/llm/generate,/v1/agent`.
+ *  The proxy still has the final say: a body its protocol detector cannot parse
+ *  is relayed byte-for-byte, exactly as before. */
+const EXTRA_MODEL_PATHS: readonly string[] = (process.env.BILI_EXTRA_MODEL_PATHS ?? "")
+    .split(",")
+    .map((entry) => entry.trim().toLowerCase())
+    .filter((entry) => entry.length > 0);
+
+/** Loopback and RFC1918 hosts: compression cannot help a request that never
+ *  crosses a network, so these are excluded from the "unrouted endpoint"
+ *  hint (dsh's own memory API and MCP health checks live here). */
+function isLocalHost(hostname: string): boolean {
+    const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (host === "localhost" || host === "::1" || host.endsWith(".local")) return true;
+    if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host)) return true;
+    const m = /^172\.(\d+)\./.exec(host);
+    return m !== null && Number(m[1]) >= 16 && Number(m[1]) <= 31;
+}
+
 export function isModelApiUrl(url: string): boolean {
     if (!/^https?:\/\//i.test(url)) return false;
     if (url.includes("/__bili/") || url.includes("/__acp/")) return false;
@@ -187,10 +211,45 @@ export function isModelApiUrl(url: string): boolean {
         const segments = u.pathname.split("/").filter((s) => s.length > 0);
         if (segments[0] === "bili") return false;
         const pathname = u.pathname.replace(/\/+$/, "");
-        return MODEL_API_SUFFIX.test(pathname);
+        if (MODEL_API_SUFFIX.test(pathname)) return true;
+        if (EXTRA_MODEL_PATHS.length === 0) return false;
+        const lowered = pathname.toLowerCase();
+        return EXTRA_MODEL_PATHS.some((entry) => lowered.includes(entry));
     } catch {
         return false;
     }
+}
+
+/** Whether an unrouted request is worth telling the operator about: only a
+ *  request that carries a body AND leaves this machine could have been
+ *  compressed. Everything else is noise that used to fire for every MCP health
+ *  probe and every dsh↔openviking memory call (2026-10-23: four lines per
+ *  restart, all loopback). */
+/** Bodies below this size are handshakes, token exchanges and probes — bili
+ *  would not compress them even if it recognized the path. */
+const REPORTABLE_BODY_BYTES = 1024;
+
+function bodyByteLength(body: RequestInit["body"]): number | undefined {
+    if (body === undefined || body === null) return 0;
+    if (typeof body === "string") return Buffer.byteLength(body, "utf8");
+    if (body instanceof Uint8Array) return body.byteLength;
+    if (body instanceof ArrayBuffer) return body.byteLength;
+    if (body instanceof URLSearchParams) return Buffer.byteLength(body.toString(), "utf8");
+    if (ArrayBuffer.isView(body)) return body.byteLength;
+    // A stream body's size is unknowable before it is read: report it.
+    return undefined;
+}
+
+export function shouldReportUnrouted(url: string, init?: RequestInit): boolean {
+    try {
+        if (isLocalHost(new URL(url).hostname)) return false;
+    } catch {
+        return false;
+    }
+    const method = (init?.method ?? "GET").toUpperCase();
+    if (method === "GET" || method === "HEAD") return false;
+    const size = bodyByteLength(init?.body);
+    return size === undefined || size >= REPORTABLE_BODY_BYTES;
 }
 
 /** True when the URL addresses bili's own control plane (`/__bili/*`,
@@ -606,7 +665,7 @@ export function installNativeFetchIntercept(state: NativeInterceptState): boolea
             }
         }
         if (!isModelApiUrl(url)) {
-            if (!isBiliControlUrl(url)) state.onUnroutedModelUrl?.(url);
+            if (!isBiliControlUrl(url) && shouldReportUnrouted(url, init)) state.onUnroutedModelUrl?.(url);
             return send(input, init);
         }
         // #1117: URL shape alone cannot claim a request — every model call in

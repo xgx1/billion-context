@@ -674,7 +674,7 @@ export function apply(ctx: PluginContext): void {
         if (unroutedEndpoints.has(key)) return;
         if (unroutedEndpoints.size >= 256) return;
         unroutedEndpoints.add(key);
-        const line = `bili-native-dsh: request sent DIRECT (uncompressed) — ${key} is not a recognized model endpoint, so bili did not route it through the proxy. bili only compresses known protocol paths (/chat/completions, /v1/messages, /responses, …); a custom-wire endpoint needs its own support.`;
+        const line = `bili-native-dsh: request sent DIRECT (uncompressed) — ${key} is not a recognized model endpoint, so bili did not route it through the proxy. Known protocol paths (/chat/completions, /v1/messages, /responses, …) are compressed automatically; for a custom-wire model endpoint set BILI_EXTRA_MODEL_PATHS=/your/path (comma-separated path substrings) and restart dsh. Requests to loopback/private hosts are not reported: nothing there crosses a network.`;
         console.error(line);
         persistClientEvent(line);
     };
