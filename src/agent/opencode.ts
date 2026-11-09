@@ -22,6 +22,7 @@ import { nativeProxyScriptPath, singleFlight } from "./native-bootstrap.js";
 import { createLiveOriginResolver, installNativeFetchIntercept, isModelApiUrl, replaceRequestTarget, routedBiliModelUrl, type NativeInterceptState } from "./native-intercept.js";
 import { createOpencodeV2Setup, type V2HttpRequestEvent, type V2State } from "./opencode-v2.js";
 import { fetchProxyVersion } from "./shared.js";
+import { logHostEvent } from "./host-log.js";
 
 export { showAcpText } from "./opencode-acp-command.js";
 export type {
@@ -111,19 +112,20 @@ async function respawnOwnProxy(): Promise<string | undefined> {
         process.env.BILLION_CONTEXT_PROXY = handle.origin;
         return handle.origin;
     } catch (err) {
-        console.error(`[bili-opencode] proxy respawn failed — model traffic goes direct (uncompressed): ${err instanceof Error ? err.message : String(err)}`);
+        logHostEvent("error", "[native-client]", `[bili-opencode] proxy respawn failed — model traffic goes direct (uncompressed): ${err instanceof Error ? err.message : String(err)}`);
         return undefined;
     }
 }
 
 const server = async (ctx: OpencodePluginContext): Promise<OpencodeHooks> => {
     if (!proxyBase) return {};
-    console.log("[bili-opencode] plugin active (proxy " + proxyBase + ")");
+    // #5706: host-safe channel — raw console.* lands on the opencode TUI terminal.
+    logHostEvent("info", "[native-client]", "[bili-opencode] plugin active (proxy " + proxyBase + ")");
     // V1 host: same SDK-default-baseURL gap as the native entry — the
     // launcher's config-file rewrite only catches explicit baseURLs. Global
     // fetch patch catches the rest; runtime recovery rides the shared state.
     if (intercept !== undefined && installNativeFetchIntercept(intercept)) {
-        console.log("[bili-opencode] v1: fetch patch installed (catches providers without an explicit baseURL)");
+        logHostEvent("info", "[native-client]", "[bili-opencode] v1: fetch patch installed (catches providers without an explicit baseURL)");
     }
     return {
         ...createAcpCommandHooks(() => intercept?.origin ?? proxyBase, ctx),
@@ -148,7 +150,7 @@ const route = intercept === undefined ? undefined : (() => {
         if (live === undefined) {
             if (!warned) {
                 warned = true;
-                console.error("[bili-opencode] no live bili proxy — model requests go direct (uncompressed)");
+                logHostEvent("error", "[native-client]", "[bili-opencode] no live bili proxy — model requests go direct (uncompressed)");
             }
             s.proxyBase = undefined;
             if (upstream !== undefined) replaceRequestTarget(e, upstream);

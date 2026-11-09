@@ -1,82 +1,106 @@
-import type { ProviderRoutes } from "./config.js";
-import { findRoute } from "./config.js";
+// #1757: opt-in removal of client-fixed request fields that strict-schema
+// upstreams reject. SenseNova's Responses gateway (token.sensenova.cn/v1/responses)
+// 400s pi-ai's fixed `reasoning.summary` with 'json: unknown field "summary"'
+// (2026-09-30 per-field matrix: reasoning.effort accepted, summary alone 400s;
+// the full pi-ai body 200s once the field is gone). Same species as
+// compat.roles (#552): a field the CLIENT sends that the upstream won't take —
+// applied at the same final-forward boundary.
+//
+// Contract (owner-decided shape A, 2026-10-01):
+// - Paths are dot-separated PLAIN-OBJECT key paths: no wildcards, no array
+//   indices ("tools[0].x" is invalid). Each segment matches [A-Za-z0-9_-]+.
+// - Merge is ADDITIVE: per-provider dropFields ∪ global dropFields. A provider
+//   entry can add paths but never retract a global one (unlike roles' per-key
+//   override — there is no per-path "off" state).
+// - Structural deletion only: object keys are removed from the parsed body;
+//   string leaves (tool-call arguments, prose) are never read or written, so
+//   user-intent payloads stay byte-exact (§7.3 wire fidelity).
+// - Unconfigured, or nothing matched ⇒ the original bytes come back unchanged:
+//   no re-stringify, so the default path stays byte-for-byte identical and
+//   #661's fingerprinting contract is untouched.
 
-/** Dotted request-body paths to delete before forwarding (for example
- *  `reasoning.summary`). A provider whose request schema is narrower than the
- *  spec the client implements answers 400 "json: unknown field" for a field
- *  the client always sends; deleting it at the forward boundary keeps every
- *  other upstream byte-identical. */
-export type CompatDropFields = readonly string[];
+import { findRoute, type ProviderRoutes } from "./config.js";
 
-/** Field-path shape accepted from config: identifiers separated by dots. */
-const PATH_RE = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/;
+const SEGMENT_RE = /^[A-Za-z0-9_-]+$/;
 
-/** Validate a `compat.dropFields` value: an array of dotted identifiers.
- *  Malformed entries are dropped rather than failing the proxy; returns
- *  undefined when nothing usable is left. */
-export function parseCompatDropFields(v: unknown): string[] | undefined {
-    if (!Array.isArray(v)) return undefined;
-    const out = v.filter((entry): entry is string => typeof entry === "string" && PATH_RE.test(entry));
-    return out.length > 0 ? out : undefined;
+function isPlainObj(v: unknown): v is Record<string, unknown> {
+    return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-/** Merge the drop list for one request: global `compat.dropFields` plus the
- *  per-provider route entry (longest-URL-prefix match, identical to the
- *  compress-settings lookup). Provider entries add to the global list — a
- *  provider cannot un-drop a global field. Empty when unconfigured, which
- *  keeps the default path byte-for-byte transparent. */
+function parsePath(p: string): boolean {
+    for (const s of p.split(".")) if (!SEGMENT_RE.test(s)) return false;
+    return true;
+}
+
+/** Validate a `compat.dropFields` value (global or per-provider): an array of
+ *  dot-separated plain-object key paths. Non-string / empty / malformed
+ *  entries are dropped individually — one bad entry never breaks the proxy —
+ *  and duplicates collapse. Returns undefined when nothing usable remains. */
+export function parseCompatDropFields(v: unknown): string[] | undefined {
+    if (!Array.isArray(v)) return undefined;
+    let out: string[] | undefined;
+    for (const entry of v) {
+        if (typeof entry !== "string") continue;
+        const p = entry.trim();
+        if (!parsePath(p)) continue;
+        if (!out) out = [];
+        if (!out.includes(p)) out.push(p);
+    }
+    return out;
+}
+
+/** Resolve the effective drop-field list for one request destination:
+ *  global ∪ per-provider (additive union, see module contract). An empty
+ *  array means "nothing configured" — callers treat it as a byte-for-byte
+ *  no-op. */
 export function resolveCompatDropFields(
     routes: ProviderRoutes,
     upstreamUrl: string | undefined,
-    globalFields: CompatDropFields | undefined,
+    globalPaths: readonly string[] | undefined,
 ): string[] {
-    const providerFields = findRoute(routes, upstreamUrl)?.compat?.dropFields;
-    if (!globalFields?.length && !providerFields?.length) return [];
-    return [...new Set([...(globalFields ?? []), ...(providerFields ?? [])])];
+    const providerPaths = findRoute(routes, upstreamUrl)?.compat?.dropFields;
+    const g = globalPaths ?? [];
+    if (g.length === 0 && !providerPaths?.length) return [];
+    const out = [...g];
+    for (const p of providerPaths ?? []) if (!out.includes(p)) out.push(p);
+    return out;
 }
 
-/** Object-level drop shared by the forward boundary (string body) and the
- *  compress-retry loops (parsed body). Absent paths are left alone, and the
- *  parent chain must already be an object, so a path never creates structure.
- *  Mutates `parsed` in place; returns the paths actually deleted. */
-export function dropCompatFieldsJson(parsed: Record<string, unknown>, fields: CompatDropFields): string[] {
-    const dropped: string[] = [];
-    for (const path of fields) {
-        const parts = path.split(".");
-        let node: Record<string, unknown> = parsed;
-        let reachable = true;
-        for (const key of parts.slice(0, -1)) {
-            const next = node[key];
-            if (!next || typeof next !== "object" || Array.isArray(next)) {
-                reachable = false;
-                break;
-            }
-            node = next as Record<string, unknown>;
+/** Structurally delete dot-paths from a parsed JSON object. Intermediate
+ *  nodes that are missing or not plain objects are skipped silently (a
+ *  configured path simply doesn't exist on this wire); only actual key
+ *  deletions count. Returns the number of keys deleted. Never throws. */
+export function dropCompatFieldsJson(parsed: Record<string, unknown>, paths: readonly string[]): number {
+    if (paths.length === 0) return 0;
+    let dropped = 0;
+    for (const raw of paths) {
+        const segs = raw.split(".");
+        let node: unknown = parsed;
+        for (let i = 0; i < segs.length - 1; i++) {
+            node = isPlainObj(node) ? node[segs[i]] : undefined;
         }
-        const leaf = parts[parts.length - 1];
-        if (reachable && Object.prototype.hasOwnProperty.call(node, leaf)) {
+        const leaf = segs[segs.length - 1];
+        if (isPlainObj(node) && Object.prototype.hasOwnProperty.call(node, leaf)) {
             delete node[leaf];
-            dropped.push(path);
+            dropped++;
         }
     }
     return dropped;
 }
 
-/** Apply the drop list to a serialized request body. Returns the original
- *  string (no re-stringify) when no path was present, so bodies that never
- *  carried the field stay byte-identical. */
-export function applyCompatDropFields(
-    body: string,
-    fields: CompatDropFields,
-): { body: string; dropped: string[] } {
-    if (fields.length === 0) return { body, dropped: [] };
-    let parsed: Record<string, unknown>;
+/** Apply the drop list to a serialized request body. Returns `{ body,
+ *  dropped }`; `body` is the ORIGINAL string whenever nothing was configured
+ *  or nothing matched (no re-stringify), otherwise the re-serialized JSON. */
+export function applyCompatDropFields(body: string, paths: readonly string[]): { body: string; dropped: number } {
+    if (paths.length === 0 || body.length === 0) return { body, dropped: 0 };
+    let parsed: unknown;
     try {
-        parsed = JSON.parse(body) as Record<string, unknown>;
+        parsed = JSON.parse(body);
     } catch {
-        return { body, dropped: [] };
+        return { body, dropped: 0 };
     }
-    const dropped = dropCompatFieldsJson(parsed, fields);
-    if (dropped.length === 0) return { body, dropped: [] };
+    if (!isPlainObj(parsed)) return { body, dropped: 0 };
+    const dropped = dropCompatFieldsJson(parsed, paths);
+    if (dropped === 0) return { body, dropped: 0 };
     return { body: JSON.stringify(parsed), dropped };
 }

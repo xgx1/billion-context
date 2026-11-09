@@ -1,5 +1,8 @@
 import { lookup } from "node:dns/promises";
 import { networkInterfaces } from "node:os";
+import { Worker } from "node:worker_threads";
+import { log as loggerLog } from "./logger.js";
+import { getResolverWedgeState, resolverWedgeRecord } from "./resolver-wedge.js";
 
 /**
  * Tunnel admission for the `/bili/<absolute-url>` zero-config branch (#409).
@@ -36,6 +39,16 @@ import { networkInterfaces } from "node:os";
  * be indistinguishable from a genuinely dead name — and the caller answers a
  * resolution failure with 5xx (transport-class), never 403 (permission-class),
  * so clients keep their retry logic alive while the resolver recovers.
+ *
+ * #5222: when those retries exhaust, ONE more probe runs in a throwaway worker
+ * thread with its own fresh libuv thread pool. A long-lived process can wedge
+ * its OWN resolver state permanently (observed on WSL2 after TUN/VPN switches:
+ * every main-pool getaddrinfo times out forever while other processes on the
+ * same machine resolve the same names fine). The worker probe distinguishes
+ * that process-local wedge (worker succeeds → admit using the worker's answer,
+ * which flows through the SAME range classification below, and log loudly that
+ * restarting the process fully restores resolution) from a machine-wide DNS
+ * outage (worker fails too → the existing unresolvable verdict, unchanged).
  */
 
 // #1686: admission-resolution budget. Per-attempt timeout because a dead OS
@@ -45,9 +58,18 @@ const RESOLVE_MAX_ATTEMPTS = 3;
 const RESOLVE_BACKOFF_MS = 250;
 const RESOLVE_TIMEOUT_MS = 2000;
 
+// #5222: worker-thread fallback budget. One-shot, only after the main pool
+// exhausted every attempt; inner < outer so the worker's own verdict message
+// lands before the outer timer terminates it.
+const WORKER_LOOKUP_TIMEOUT_MS = 3000;
+const WORKER_INNER_TIMEOUT_MS = 2500;
+// Loud-log cadence for a confirmed wedge: once per episode window; any
+// main-pool success starts a new episode (the next wedge logs again).
+const WEDGE_LOG_INTERVAL_MS = 5 * 60 * 1000;
+
 export const BILI_TUNNEL_HEADER = "x-bili-tunnel";
 
-export type IpClass = "loopback" | "linkLocal" | "private" | "public";
+type IpClass = "loopback" | "linkLocal" | "private" | "public";
 
 /** Parse a v4 quad or v6 literal (incl. ::ffff: mapped); null for names. */
 export function parseIpLiteral(s: string): string | null {
@@ -102,7 +124,7 @@ export type ResolveHost = (host: string) => Promise<string[]>;
 // missing from @types/node's LookupOptions — race instead of casting. The
 // losing lookup stays handled (Promise.race subscribes to both sides), so a
 // late OS-resolver failure cannot surface as an unhandled rejection.
-export const dnsResolveHost: ResolveHost = async (host) => {
+const dnsResolveHost: ResolveHost = async (host) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
         const res = await Promise.race([
@@ -117,6 +139,69 @@ export const dnsResolveHost: ResolveHost = async (host) => {
         if (timer) clearTimeout(timer);
     }
 };
+
+type WorkerProbe = (host: string) => Promise<string[]>;
+
+// Runs in a throwaway worker thread: its libuv thread pool is brand new, so a
+// stuck main-pool getaddrinfo state cannot follow it in (#5222). workerData
+// carries host + inner deadline; the first postMessage wins.
+const WORKER_LOOKUP_SOURCE = [
+    'const { parentPort, workerData } = require("node:worker_threads");',
+    'const dns = require("node:dns");',
+    'let sent = false;',
+    'const send = (m) => { if (!sent) { sent = true; try { parentPort.postMessage(m); } catch { /* port closed */ } } };',
+    'const t = setTimeout(() => send({ ok: false, error: "ETIMEDOUT" }), workerData.timeoutMs);',
+    'dns.promises.lookup(workerData.host, { all: true, family: 0 })',
+    '  .then((res) => { clearTimeout(t); send({ ok: true, addrs: res.map((r) => r.address) }); })',
+    '  .catch((err) => { clearTimeout(t); send({ ok: false, error: String(err && err.code ? err.code : err) }); });',
+].join("\n");
+
+/** #5222: one-shot lookup in a fresh worker thread (fresh libuv pool). Throws
+ *  on timeout or resolver failure (code ETIMEDOUT / the reported code). */
+export const workerResolveHost: WorkerProbe = (host) =>
+    new Promise<string[]>((resolve, reject) => {
+        let settled = false;
+        let worker: Worker | undefined;
+        const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            try { void worker?.terminate().catch(() => undefined); } catch { /* already gone */ }
+            reject(Object.assign(new Error("ETIMEDOUT"), { code: "ETIMEDOUT" }));
+        }, WORKER_LOOKUP_TIMEOUT_MS);
+        timer.unref?.();
+        try {
+            worker = new Worker(WORKER_LOOKUP_SOURCE, { eval: true, workerData: { host, timeoutMs: WORKER_INNER_TIMEOUT_MS } });
+        } catch (err) {
+            settled = true;
+            clearTimeout(timer);
+            reject(err);
+            return;
+        }
+        worker.once("message", (msg: { ok?: boolean; addrs?: string[]; error?: string }) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (msg && msg.ok === true && Array.isArray(msg.addrs)) resolve(msg.addrs);
+            else reject(Object.assign(new Error(`worker dns lookup failed (${String(msg?.error ?? "unknown")})`), { code: typeof msg?.error === "string" && msg.error ? msg.error : "EWORKERLOOKUP" }));
+        });
+        worker.once("error", (err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            reject(err);
+        });
+    });
+
+let lastWedgeLogAt = 0;
+/** A main-pool success means the resolver is healthy again → the next wedge
+ *  episode logs afresh instead of inheriting this one's cadence. */
+function noteResolverHealthy(): void { lastWedgeLogAt = 0; }
+function noteWedgeConfirmed(host: string): void {
+    const now = Date.now();
+    if (now - lastWedgeLogAt < WEDGE_LOG_INTERVAL_MS) return;
+    lastWedgeLogAt = now;
+    loggerLog("warn", `[tunnel] ${host}: main-thread DNS failed all ${RESOLVE_MAX_ATTEMPTS} attempts but a FRESH worker thread resolved it — this process's resolver state is wedged (e.g. after a WSL/VPN network switch). Admitted via the worker result; RESTART THE PROXY PROCESS to fully restore name resolution (outbound connects share the wedged pool).`);
+}
 
 let localAddrCache: { at: number; ips: Set<string> } | undefined;
 /** All addresses considered "this machine": 127/8 + ::1 + every interface unicast addr. */
@@ -136,7 +221,7 @@ export function localMachineIps(): Set<string> {
     return localAddrCache.ips;
 }
 
-export interface TunnelCheckContext {
+interface TunnelCheckContext {
     /** Port this proxy is actually serving on (server.address()). */
     selfPort: number | undefined;
     clientLoopback: boolean;
@@ -145,9 +230,28 @@ export interface TunnelCheckContext {
     localIps?: () => Set<string>;
     /** Backoff between admission-resolution retries (default RESOLVE_BACKOFF_MS). */
     resolveBackoffMs?: number;
+    /**
+     * #2124: this destination's egress leaves through an upstream proxy, which
+     * resolves it REMOTELY (CONNECT \x3chost\x3e:\x3cport\x3e) — bili never sees the IP, so
+     * classifying a hostname against the local resolver measured the wrong object
+     * and a polluted/unreachable resolver hard-denied valid public destinations.
+     * Hostnames are then delegated to the proxy (no local classification); IP
+     * literals and direct-egress hostnames are unaffected.
+     */
+    egressProxied?: boolean;
+    /**
+     * #5222: after the main-pool resolver exhausts RESOLVE_MAX_ATTEMPTS, run ONE
+     * throwaway worker-thread lookup (fresh libuv pool) to separate a
+     * process-local resolver wedge from a machine-wide DNS outage. Default on;
+     * set false to keep the legacy fail-fast-unresolvable behavior (tests, or
+     * embedded hosts where spawning workers is undesirable).
+     */
+    workerFallback?: boolean;
+    /** #5222: test seam for the worker stage (defaults to workerResolveHost). */
+    workerProbe?: WorkerProbe;
 }
 
-export type TunnelVerdict = { ok: true } | { ok: false; code: "self" | "linkLocal" | "privateRemote" | "unresolvable" | "invalid"; message: string };
+type TunnelVerdict = { ok: true } | { ok: false; code: "self" | "linkLocal" | "privateRemote" | "unresolvable" | "invalid"; message: string };
 
 function allowlistHit(host: string, port: number, allowlist: string[]): boolean {
     const h = host.toLowerCase();
@@ -168,6 +272,14 @@ export async function checkTunnelDestination(origin: string, ctx: TunnelCheckCon
     const literal = parseIpLiteral(host);
     if (literal) {
         ips = [normalizeIpLiteral(literal)];
+    } else if (ctx.egressProxied) {
+        // #2124: egress leaves through an upstream proxy, which resolves the
+        // destination REMOTELY (CONNECT \x3chost\x3e:\x3cport\x3e) — bili never sees the IP, so
+        // local-resolver classification measured the wrong object and hard-denied
+        // valid public names under a polluted/unreachable resolver. Delegate to the
+        // proxy; the x-bili-tunnel marker + management-plane rejection still blocks
+        // reaching the proxy's own /__bili/ plane.
+        return { ok: true };
     } else {
         // #1686: bounded retry — a transiently unreachable DNS server must not
         // masquerade as a dead name. Only throws are retried; an empty answer
@@ -175,18 +287,68 @@ export async function checkTunnelDestination(origin: string, ctx: TunnelCheckCon
         const resolve = ctx.resolveHost ?? dnsResolveHost;
         const backoff = ctx.resolveBackoffMs ?? RESOLVE_BACKOFF_MS;
         let resolved: string[] | undefined;
+        let lastErrCode: string | undefined;
         for (let attempt = 1; attempt <= RESOLVE_MAX_ATTEMPTS; attempt++) {
             try {
                 resolved = await resolve(host);
+                noteResolverHealthy();
                 break;
-            } catch {
+            } catch (err) {
+                const code = (err as { code?: string } | null)?.code;
+                if (code) lastErrCode = code;
                 if (attempt === RESOLVE_MAX_ATTEMPTS) break;
                 await new Promise<void>((r) => setTimeout(r, backoff));
             }
         }
-        if (resolved === undefined) return { ok: false, code: "unresolvable", message: `cannot resolve tunnel destination ${host}` };
+        // #5221 phase 2: feed the wedge detector with the MAIN pool's verdict — before
+        // the worker stage, because the probe mitigates admission but does not heal the
+        // pool (outbound connects still use it). resolvedOk semantics: the resolver
+        // ANSWERED (an empty answer still proves reachability); only a thrown lookup is
+        // wedge evidence. A worker-rescued admission therefore still counts as wedge
+        // evidence (#5326 coupling: without this the alarm goes silent in exactly the
+        // scenario it exists for).
+        resolverWedgeRecord(host, resolved !== undefined);
+        if (resolved === undefined) {
+            // #5322: force an immediate eval so the warn log fires at the moment of
+            // tripping instead of on the next status poll.
+            getResolverWedgeState();
+        }
+        let workerStageRan = false;
+        // #5222: the main pool gave up — one fresh-pool probe before denying. A
+        // long-lived process can wedge its own resolver state permanently
+        // (WSL2/TUN switches observed in the wild); the worker succeeds exactly
+        // when the MACHINE can still resolve, which is what admission needs. Its
+        // answer flows through the SAME classification below — the fallback
+        // admits nothing it would not admit from the main pool.
+        if (resolved === undefined && ctx.workerFallback !== false) {
+            workerStageRan = true;
+            try {
+                resolved = await (ctx.workerProbe ?? workerResolveHost)(host);
+                noteWedgeConfirmed(host);
+            } catch {
+                // machine-wide failure (or worker spawn failure): keep the
+                // legacy unresolvable verdict below; lastErrCode stays the
+                // main pool's own measurement.
+            }
+        }
+        if (resolved === undefined) return {
+            ok: false,
+            code: "unresolvable",
+            // #5224: a long-lived process can hold stale OS-resolver state after a
+            // WSL/VPN change (glibc caches resolv.conf; libuv getaddrinfo ages out),
+            // so every admission fails until restart even though a fresh process resolves.
+            message: `cannot resolve tunnel destination ${host}${lastErrCode ? ` (${lastErrCode})` : ""}: local name resolution failed${workerStageRan ? " and a fresh resolver thread also failed" : ""} — the local resolver may be unreachable or taken over by another DNS service (VPN/MagicDNS); route egress through an upstream proxy to have the destination resolved remotely, or restart the bili proxy process (a long-lived process can hold a stale system-resolver state after a WSL/VPN network change; a fresh process re-reads it)`,
+        };
         ips = resolved;
         if (ips.length === 0) return { ok: false, code: "unresolvable", message: `no addresses for tunnel destination ${host}` };
+        // #2143: mDNS names (.local / single-label) answer with an unreachable
+        // fe80:: AAAA beside the routable A record. A bare fe80:: has no zone
+        // scope, so it can never be a connect target — safe to drop ONLY when a
+        // non-link-local answer coexists; a pure link-local answer keeps its
+        // hard deny in Layer 2. Hostname path only; IP literals skip this.
+        if (ips.some((ip) => classifyIp(ip) === "linkLocal") && ips.some((ip) => classifyIp(ip) !== "linkLocal")) {
+            ips = ips.filter((ip) => classifyIp(ip) !== "linkLocal");
+        }
     }
     // Layer 1: the proxy itself — the /__bili/ management plane must never be
     // reachable through the tunnel, from any client. 0.0.0.0/:: as a

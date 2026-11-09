@@ -14,6 +14,7 @@ import {
     createContentStore,
     createCore,
     defaultConfig,
+    syncBlocks,
     STORED_PLACEHOLDER_MARKER,
     type Config,
     type CoreMessage,
@@ -98,9 +99,9 @@ function armParent(body: Body, fold: { startId: string; endId: string }, ccr: bo
     return { parent, core, config, blockId: block.blockId, turnMsgs: turn.messages };
 }
 
-function forkChild(a: Armed, forkBody: Body): Session {
+async function forkChild(a: Armed, forkBody: Body): Promise<Session> {
     const child = getSession(sid("child"), META);
-    maybeAdoptForkBlocks({
+    await maybeAdoptForkBlocks({
         session: child,
         parentId: a.parent.id,
         protocol: "openai",
@@ -137,7 +138,7 @@ test("cloneStoreForRefs: ref-filtered independent clone", () => {
     assert.equal(cloneStoreForRefs(createContentStore(), []), null);
 });
 
-test("fork of armed parent resolves adopted covered refs via acp_retrieve (#1341)", () => {
+for (const shortView of [false, true]) test(`fork of ${shortView ? "view-deactivated" : "armed"} parent retains compression and retrievable originals`, async () => {
     const body: Body = {
         model: "test-model",
         messages: [
@@ -151,6 +152,11 @@ test("fork of armed parent resolves adopted covered refs via acp_retrieve (#1341
     };
     const armed = armParent(body, { startId: "m00001", endId: "m00005" }, true);
     const { parent } = armed;
+    if (shortView) {
+        parent.state = syncBlocks([], parent.state).state;
+        assert.equal(parent.state.blocks.some(b => b.active), false);
+    }
+    const stateBefore = JSON.stringify(parent.state);
     const pstore = contentStoreOf(parent);
     // Arrival: m00003 (BIG_A), m00008 (BIG_B). Fold-time: m00001..m00005 minus
     // the already-stored m00003.
@@ -160,8 +166,9 @@ test("fork of armed parent resolves adopted covered refs via acp_retrieve (#1341
 
     const forkBody = structuredClone(body);
     forkBody.messages[7] = { role: "tool", tool_call_id: "call_b", content: `${BIG_B}\n(edited branch)` };
-    const child = forkChild(armed, forkBody);
+    const child = await forkChild(armed, forkBody);
 
+    assert.equal(JSON.stringify(parent.state), stateBefore, "fork recovery never mutates source state");
     assert.equal(child.state.blocks.length, 1);
     assert.ok(child.state.blocks[0].active);
     assert.equal(child.state.blocks[0].blockId, armed.blockId);
@@ -169,16 +176,17 @@ test("fork of armed parent resolves adopted covered refs via acp_retrieve (#1341
 
     const cstore = contentStoreOf(child);
     assert.ok(cstore.byRef["m00003"], "covered ref adopted into child store");
-    // AC1: hit with the true original text.
-    const ack = executeRetrieve({ ref: "m00003" }, child);
-    assert.match(ack, /retrieved m00003/);
-    const inj = drainPendingRetrievals(child)[0];
-    assert.ok(inj.text?.includes(BIG_A.slice(0, 200)), "injection carries the true original");
-    assert.ok(!inj.text?.includes(STORED_PLACEHOLDER_MARKER));
+    // AC1: hit with the true original text (GHSA jc6g v2: the tool result
+    // itself carries the framed original — nothing queues).
+    const ack = executeRetrieve({ ref: "m00003" }, child).text;
+    assert.match(ack, /acp-retrieved #m00003/);
+    assert.ok(ack.includes(BIG_A.slice(0, 200)), "the tool result carries the true original");
+    assert.ok(!ack.includes(STORED_PLACEHOLDER_MARKER));
+    assert.equal(drainPendingRetrievals(child).length, 0, "v2 delivers inline — nothing queued");
     // Ref-filtered: the edited message's ref (m00008) is NOT carried — the
     // child will self-heal its own m00008 on its next turn.
     assert.equal(cstore.byRef["m00008"], undefined);
-    assert.match(executeRetrieve({ ref: "m00008" }, child), /not found/);
+    assert.match(executeRetrieve({ ref: "m00008" }, child).text, /not found/);
     // AC2: no placeholder-shaped payloads.
     for (const payload of Object.values(cstore.byHash)) {
         assert.ok(!payload.includes(STORED_PLACEHOLDER_MARKER));
@@ -192,7 +200,7 @@ test("fork of armed parent resolves adopted covered refs via acp_retrieve (#1341
     assert.equal(child.contentStoreDirty, true);
 });
 
-test("refs cited by placeholder-shaped incoming messages are adopted too (#1341)", () => {
+test("refs cited by placeholder-shaped incoming messages are adopted too (#1341)", async () => {
     // Small tool output in the shared prefix (never placeholderized, so the
     // block stays adoptable); the big result sits OUTSIDE the fold span and
     // is stored at arrival time as m00007.
@@ -240,7 +248,7 @@ test("refs cited by placeholder-shaped incoming messages are adopted too (#1341)
             { role: "assistant", content: "yes, fixed" },
         ],
     };
-    const child = forkChild(armed, forkBody);
+    const child = await forkChild(armed, forkBody);
 
     const cstore = contentStoreOf(child);
     assert.ok(cstore.byRef["m00007"], "cited ref adopted into child store");
@@ -248,14 +256,14 @@ test("refs cited by placeholder-shaped incoming messages are adopted too (#1341)
     // Pre-turn: only the covered refs m00001..m00004 are seeded into
     // messageRefs; the store index is deliberately independent of it.
     assert.equal(child.state.messageRefs.byRef["m00007"], undefined);
-    const ack = executeRetrieve({ ref: "m00007" }, child);
-    assert.match(ack, /retrieved m00007/);
-    assert.ok(drainPendingRetrievals(child)[0].text?.includes(BIG_B.slice(0, 200)));
+    const ack = executeRetrieve({ ref: "m00007" }, child).text;
+    assert.match(ack, /acp-retrieved #m00007/);
+    assert.ok(ack.includes(BIG_B.slice(0, 200)), "adopted original rides in the tool result (v2)");
 
     // The child's own next request + fold must not clobber the adopted entry
-    // (append-only, first write wins) — even though the child's own m00007 is
-    // a different branch message (ref numbers are session-scoped; the
-    // placeholder's promise is what retrieval honors).
+    // (append-only, first write wins). The child's own branch messages are
+    // numbered above the parent's highest ref, so the placeholder's #m00007
+    // keeps denoting the parent's message rather than a new branch message.
     storeEffectiveCcr(child, { enabled: true, minToolTokens: 50 });
     const t2 = armed.core.processTurn({
         messages: openaiToCore(forkBody).msgs,
@@ -268,17 +276,20 @@ test("refs cited by placeholder-shaped incoming messages are adopted too (#1341)
     child.state = t2.state;
     adoptContentStore(child, t2.contentStore);
     assert.equal(t2.contentStore.byRef["m00007"].hash, cstore.byRef["m00007"].hash);
+    const childRef = (i: number) => child.state.messageRefs.byRaw[t2.messages[i].id];
+    assert.equal(childRef(3), "m00012", "branch numbering starts above the parent's m00010");
     applyRanges(
-        parseCompressInput({ content: [{ startId: "m00006", endId: "m00009", summary: "Branch phase folded.", topic: "Branch" }] }),
+        parseCompressInput({ content: [{ startId: childRef(3), endId: childRef(6), summary: "Branch phase folded.", topic: "Branch" }] }),
         { core: armed.core, config: armed.config, messages: t2.messages, session: child, log: () => {} },
     );
     assert.ok([...child.state.blocks].some((b) => b.active && b.blockId !== armed.blockId), "child's own fold created a second block");
     assert.equal(contentStoreOf(child).byRef["m00007"].hash, cstore.byRef["m00007"].hash, "adopted entry survives the child's own fold");
-    assert.match(executeRetrieve({ ref: "m00007" }, child), /retrieved m00007/);
-    assert.ok(drainPendingRetrievals(child)[0].text?.includes(BIG_B.slice(0, 200)));
+    const reAck = executeRetrieve({ ref: "m00007" }, child).text;
+    assert.match(reAck, /acp-retrieved #m00007/);
+    assert.ok(reAck.includes(BIG_B.slice(0, 200)), "still retrievable in the tool result after the fold");
 });
 
-test("child persists its own companion and survives a proxy restart (#1341)", () => {
+test("child persists its own companion and survives a proxy restart (#1341)", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "bili-fork-ccr-"));
     _setStoreForTest(new SessionStore({ dir, debounceMs: 0 }));
     try {
@@ -296,7 +307,7 @@ test("child persists its own companion and survives a proxy restart (#1341)", ()
         const armed = armParent(body, { startId: "m00001", endId: "m00005" }, true);
         const forkBody = structuredClone(body);
         forkBody.messages[7] = { role: "tool", tool_call_id: "call_b", content: `${BIG_B}\n(edited branch)` };
-        const child = forkChild(armed, forkBody);
+        const child = await forkChild(armed, forkBody);
         assert.equal(contentStoreOf(child).byRef["m00003"] ? true : false, true);
 
         assert.ok(getStore().flushSync(child), "flush wrote the child's records");
@@ -308,15 +319,16 @@ test("child persists its own companion and survives a proxy restart (#1341)", ()
         assert.equal(dropSessionForGc(child.id), true, "evict from memory (restart)");
         const reloaded = getSession(child.id, META);
         assert.equal(reloaded.state.blocks.length, 1);
-        assert.match(executeRetrieve({ ref: "m00003" }, reloaded), /retrieved m00003/);
-        assert.ok(drainPendingRetrievals(reloaded)[0].text?.includes(BIG_A.slice(0, 200)), "true original after reload");
+        const ack = executeRetrieve({ ref: "m00003" }, reloaded).text;
+        assert.match(ack, /acp-retrieved #m00003/);
+        assert.ok(ack.includes(BIG_A.slice(0, 200)), "true original after reload (v2 tool result)");
     } finally {
         _setStoreForTest(new SessionStore({ enabled: false }));
         rmrf(dir);
     }
 });
 
-test("fork of a CCR-less parent is unchanged: no store, no artifact (#1341)", () => {
+test("fork of a CCR-less parent is unchanged: no store, no artifact (#1341)", async () => {
     const body: Body = {
         model: "test-model",
         messages: [
@@ -331,14 +343,14 @@ test("fork of a CCR-less parent is unchanged: no store, no artifact (#1341)", ()
     };
     const armed = armParent(body, { startId: "m00001", endId: "m00005" }, false);
     assert.equal(Object.keys(contentStoreOf(armed.parent).byRef).length, 0, "CCR off: nothing stored");
-    const child = forkChild(armed, structuredClone(body));
+    const child = await forkChild(armed, structuredClone(body));
     assert.equal(child.state.blocks.length, 1, "block adoption itself still happens");
     assert.equal(child.state.blocks[0].blockId, armed.blockId);
     assert.equal(child.contentStore, undefined, "no store materialized on the child");
     assert.notEqual(child.contentStoreDirty, true, "no dirty flag, hence no envelope write");
 });
 
-test("adoption disabled leaves the fork without blocks or store (#1341)", () => {
+test("adoption disabled leaves the fork without blocks or store (#1341)", async () => {
     const body: Body = {
         model: "test-model",
         messages: [
@@ -352,7 +364,7 @@ test("adoption disabled leaves the fork without blocks or store (#1341)", () => 
     };
     const armed = armParent(body, { startId: "m00001", endId: "m00005" }, true);
     const child = getSession(sid("child"), META);
-    maybeAdoptForkBlocks({
+    await maybeAdoptForkBlocks({
         session: child,
         parentId: armed.parent.id,
         protocol: "openai",

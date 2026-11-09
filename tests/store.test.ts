@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -73,7 +73,7 @@ test("parseCompressSettings: ccr key validates shape and types", () => {
     assert.deepEqual(okFull.ccr, { enabled: true, minToolTokens: 500, excludeTools: ["webfetch"], toolName: "fetch_original", maxHeadChars: 64 });
 
     // toolName is trimmed; empty after trim is invalid
-    assert.equal(parseCompressSettings({ ccr: { toolName: "  lookup  " } }).ccr?.toolName, "lookup");
+    assert.equal(parseCompressSettings({ ccr: { toolName: "  lookup  " } })?.ccr?.toolName, "lookup");
     assert.equal(parseCompressSettings({ ccr: { toolName: "   " } }), undefined);
     // wrong types reject the whole settings block (fail loudly, #155)
     assert.equal(parseCompressSettings({ ccr: { enabled: "yes" } }), undefined);
@@ -158,30 +158,29 @@ test("integration: ccr explicitly off → byte-identical pass-through", () => {
     assert.equal(Object.keys(turn.contentStore.byRef).length, 0);
 });
 
-test("executeRetrieve: hit queues injection + ack, miss self-corrects, tool name follows config", () => {
+test("executeRetrieve: hit returns the framed original IN the tool result (GHSA jc6g v2), miss self-corrects, tool name follows config", () => {
     const session = getSession(`t-ccr-${Math.random().toString(36).slice(2)}`);
     storeEffectiveCcr(session, { enabled: true, toolName: "lookup", minToolTokens: 50 });
     assert.equal(retrieveToolName(session), "lookup");
     adoptContentStore(session, turnWith(ccrConfig()).contentStore);
     const ref = Object.keys(session.contentStore!.byRef)[0]!;
 
-    const ack = executeRetrieve({ ref }, session);
-    assert.match(ack, new RegExp(`retrieved ${ref}: [\\d,]+ tok`));
+    const out = executeRetrieve({ ref }, session).text;
+    assert.match(out, new RegExp(`acp-retrieved #${ref}`), "framed as untrusted data");
+    assert.ok(out.includes(BIG_TEXT.slice(0, 80)), "the tool result itself carries the full original");
     assert.equal(session.stats.retrieveCalls, 1);
     assert.equal(session.stats.retrieveHits, 1);
-    const injections = drainPendingRetrievals(session);
-    assert.equal(injections.length, 1);
-    assert.equal(injections[0]!.id, `acp_retrieved_${ref}`);
-    assert.ok(injections[0]!.text.includes(BIG_TEXT.slice(0, 80)), "injection carries the full original");
+    assert.equal(session.stats.retrieveDelivered, 1, "delivered inline at retrieve time");
+    assert.equal(session.pendingRetrievals.length, 0, "nothing queued — the injection channel is gone");
     assert.equal(drainPendingRetrievals(session).length, 0);
 
-    const miss = executeRetrieve({ ref: "m99999" }, session);
+    const miss = executeRetrieve({ ref: "m99999" }, session).text;
     assert.match(miss, /not found/);
     assert.equal(session.stats.retrieveMisses, 1);
     assert.equal(session.stats.retrieveCalls, 2);
     assert.equal(drainPendingRetrievals(session).length, 0, "a miss queues nothing");
     // malformed arg is a miss, not a crash
-    assert.match(executeRetrieve({}, session), /ref/);
+    assert.match(executeRetrieve({}, session).text, /ref/);
     assert.equal(session.stats.retrieveMisses, 2);
 });
 
@@ -262,6 +261,198 @@ test("flushAll retries a dirty content store after a transient write failure", a
     }
 });
 
+test("#2298: boot scan silently skips co-resident CCR content-store files (no invalid-record warns)", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-ccr-bootskip-"));
+    try {
+        const writer = new SessionStore({ dir, debounceMs: 0 });
+        _setStoreForTest(writer);
+        const session = getSession(`ccr-bootskip-${Math.random().toString(36).slice(2)}`);
+        storeEffectiveCcr(session, { enabled: true, minToolTokens: 50 });
+        adoptContentStore(session, turnWith(ccrConfig()).contentStore);
+        assert.ok(writer.flushSync(session), "session + content-store envelope persisted");
+        const envelope = findEnvelope(dir);
+        assert.ok(envelope, "content-store envelope written next to the session JSON");
+
+        // Fresh-process simulation: a NEW store boots over the same tree —
+        // the pre-fix behavior logged one "skipping invalid record" warn per
+        // content-store file here (711 in the #2293 field report).
+        const logs: string[] = [];
+        const booted = new SessionStore({ dir, debounceMs: 0, log: (level, msg) => logs.push(`${level}:${msg}`) });
+        const loaded = await booted.boot();
+        assert.ok(loaded.has(session.id), "the session itself still loads at boot");
+        assert.equal(
+            logs.filter((line) => line.includes("skipping invalid record")).length,
+            0,
+            `no invalid-record warns for the co-resident content store: ${logs.join(" | ")}`,
+        );
+        assert.ok(!logs.some((line) => line.includes(".content-store.json")), "content-store file never surfaces in boot logs");
+    } finally {
+        _setStoreForTest(new SessionStore({ enabled: false }));
+        rmrf(dir);
+    }
+});
+
+// #2674: the CCR content-store companion write is atomic (same-dir temp +
+// rename, mirroring kernel StateStore.writeInner). Pin the contract end-to-end:
+// a successful save leaves no temp orphans; a failed save preserves the previous
+// envelope byte-identical and stays dirty; a crashed write (orphaned temp) leaves
+// the live envelope retrievable; a hand-truncated file degrades loudly to fresh;
+// and the boot sweep clears every leftover .tmp-* orphan (not just .tmp-enc-*).
+
+function findTmpOrphans(root: string): string[] {
+    const out: string[] = [];
+    for (const d of readdirSync(root)) {
+        const p = path.join(root, d);
+        if (!statSync(p).isDirectory()) continue;
+        for (const f of readdirSync(p)) {
+            if (f.startsWith(".tmp-")) out.push(path.join(p, f));
+        }
+    }
+    return out;
+}
+
+test("#2674: successful content-store save leaves no .tmp-* orphans (temp + rename)", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-ccr-atomic-"));
+    const store = new SessionStore({ dir, debounceMs: 0 });
+    _setStoreForTest(store);
+    try {
+        const session = getSession(`ccr-atomic-${Math.random().toString(36).slice(2)}`);
+        storeEffectiveCcr(session, { enabled: true, minToolTokens: 50 });
+        adoptContentStore(session, turnWith(ccrConfig()).contentStore);
+        const ref = Object.keys(session.contentStore!.byRef)[0]!;
+        assert.ok(store.flushSync(session), "session + content-store persisted");
+        assert.ok(findEnvelope(dir), "content-store envelope written");
+        assert.deepEqual(findTmpOrphans(dir), [], "no .tmp-* orphan left behind after a successful save");
+        assert.ok(store.loadContentStore(session)?.byRef[ref], "stored original still retrievable");
+    } finally {
+        store.cancelAll();
+        _setStoreForTest(new SessionStore({ enabled: false }));
+        rmrf(dir);
+    }
+});
+
+// #2674: skipped on win32 — the forced failure below uses chmodSync(0o500),
+// which NTFS ignores (POSIX-only); node:fs has no portable EACCES primitive, so
+// the byte-identical assertion would flip there. Atomicity stays pinned on
+// Windows by the no-orphan / crashed-temp / boot-sweep pins.
+test("#2674: a failed content-store save leaves the previous envelope byte-identical and stays dirty", {
+    skip: process.platform === "win32" ? "chmod-based EACCES injection is POSIX-only (NTFS ignores mode bits), #2674" : false,
+}, () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-ccr-atomicfail-"));
+    const logs: string[] = [];
+    const store = new SessionStore({ dir, debounceMs: 60_000, log: (level, msg) => logs.push(`${level}:${msg}`) });
+    _setStoreForTest(store);
+    try {
+        const session = getSession(`ccr-atomicfail-${Math.random().toString(36).slice(2)}`);
+        storeEffectiveCcr(session, { enabled: true, minToolTokens: 50 });
+        adoptContentStore(session, turnWith(ccrConfig()).contentStore);
+        assert.ok(store.flushSync(session));
+        const file = findEnvelope(dir)!;
+        const protoDir = path.dirname(file);
+        const v1 = readFileSync(file);
+
+        adoptContentStore(session, turnTwoResults(ccrConfig()).contentStore);
+        assert.ok(session.contentStore?.byRef.m00005, "second turn adds a new stored ref");
+        chmodSync(protoDir, 0o500);
+        try {
+            store.scheduleSave(session);
+            assert.ok(readFileSync(file).equals(v1), "previous envelope byte-identical after the failed write");
+            assert.equal(session.contentStoreDirty, true, "failed save re-marks the store dirty for retry");
+            assert.ok(logs.some((l) => l.includes("content-store write failed")), "the failure was warned");
+            assert.deepEqual(findTmpOrphans(dir), [], "the failed temp was unlinked — none left behind");
+        } finally {
+            chmodSync(protoDir, 0o700);
+        }
+    } finally {
+        store.cancelAll();
+        _setStoreForTest(new SessionStore({ enabled: false }));
+        rmrf(dir);
+    }
+});
+
+test("#2674: a crashed content-store write (orphaned temp) leaves the live envelope retrievable", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-ccr-atomiccrash-"));
+    const store = new SessionStore({ dir, debounceMs: 0 });
+    _setStoreForTest(store);
+    try {
+        const session = getSession(`ccr-atomiccrash-${Math.random().toString(36).slice(2)}`);
+        storeEffectiveCcr(session, { enabled: true, minToolTokens: 50 });
+        adoptContentStore(session, turnWith(ccrConfig()).contentStore);
+        const ref = Object.keys(session.contentStore!.byRef)[0]!;
+        assert.ok(store.flushSync(session));
+        const file = findEnvelope(dir)!;
+        const liveBefore = readFileSync(file);
+
+        // Simulate a process death BETWEEN the temp write and the rename: a
+        // truncated temp sits beside the still-intact live envelope. Pre-fix the
+        // crash truncated the live file itself and dropped every stored original.
+        const orphan = path.join(path.dirname(file), `.tmp-${path.basename(file, ".json")}-99999-1`);
+        writeFileSync(orphan, liveBefore.subarray(0, Math.floor(liveBefore.length / 2)), "utf8");
+        assert.ok(existsSync(orphan), "post-crash state: truncated temp present");
+
+        assert.ok(readFileSync(file).equals(liveBefore), "live envelope byte-identical — the crash hit the temp, not the file");
+        assert.ok(store.loadContentStore(session)?.byRef[ref], "the stored original is still retrievable after the crash");
+    } finally {
+        store.cancelAll();
+        _setStoreForTest(new SessionStore({ enabled: false }));
+        rmrf(dir);
+    }
+});
+
+test("#2674: a hand-truncated content-store file degrades to a fresh store, loudly warned", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-ccr-atomictrunc-"));
+    const logs: string[] = [];
+    const store = new SessionStore({ dir, debounceMs: 0, log: (level, msg) => logs.push(`${level}:${msg}`) });
+    _setStoreForTest(store);
+    try {
+        const session = getSession(`ccr-atomictrunc-${Math.random().toString(36).slice(2)}`);
+        storeEffectiveCcr(session, { enabled: true, minToolTokens: 50 });
+        adoptContentStore(session, turnWith(ccrConfig()).contentStore);
+        assert.ok(store.flushSync(session));
+        const file = findEnvelope(dir)!;
+        const full = readFileSync(file);
+
+        writeFileSync(file, full.subarray(0, Math.floor(full.length / 2)), "utf8");
+        const loaded = store.loadContentStore(session);
+        assert.equal(loaded, null, "corrupt envelope degrades to a fresh store (retrieve misses, no crash)");
+        assert.ok(logs.some((l) => l.includes("malformed, starting fresh") || l.includes("unreadable, starting fresh")), "the degradation was loudly warned");
+    } finally {
+        store.cancelAll();
+        _setStoreForTest(new SessionStore({ enabled: false }));
+        rmrf(dir);
+    }
+});
+
+test("#2674: boot sweep removes leftover .tmp-* orphans (not just .tmp-enc-*)", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-ccr-atomicsweep-"));
+    const writer = new SessionStore({ dir, debounceMs: 0 });
+    _setStoreForTest(writer);
+    try {
+        const session = getSession(`ccr-atomicsweep-${Math.random().toString(36).slice(2)}`);
+        storeEffectiveCcr(session, { enabled: true, minToolTokens: 50 });
+        adoptContentStore(session, turnWith(ccrConfig()).contentStore);
+        assert.ok(writer.flushSync(session));
+        const file = findEnvelope(dir)!;
+        const protoDir = path.dirname(file);
+
+        const csOrphan = path.join(protoDir, `.tmp-${path.basename(file, ".json")}-99999-1`);
+        const encOrphan = `${file}.tmp-enc-99999-1700000000000`;
+        writeFileSync(csOrphan, "stale content-store temp");
+        writeFileSync(encOrphan, "stale codec temp");
+
+        const booted = new SessionStore({ dir, debounceMs: 0 });
+        const loaded = await booted.boot();
+        assert.ok(loaded.has(session.id), "the session still loads at boot");
+        assert.equal(existsSync(csOrphan), false, "leftover .tmp-* content-store temp swept");
+        assert.equal(existsSync(encOrphan), false, "legacy .tmp-enc-* temp still swept");
+        assert.ok(existsSync(file), "the live envelope itself is NOT swept");
+    } finally {
+        writer.cancelAll();
+        _setStoreForTest(new SessionStore({ enabled: false }));
+        rmrf(dir);
+    }
+});
+
 // [#1343] Delivery-lifecycle coverage: every ack→loss path is observable
 // (counter + corrective note), never silent. Sessions are in-memory
 // (BILI_PERSIST=0); the durable ledger lives in session.metadata.
@@ -273,11 +464,21 @@ function seedCCR() {
     return { session, ref };
 }
 
+// GHSA jc6g v2: executeRetrieve no longer queues — it delivers inline. The
+// lifecycle tests below exercise the SURVIVING carrier/ledger/note machinery
+// against the legacy state a pre-v2 process could have left behind (an
+// in-flight carrier at upgrade time, a ledger entry persisted across a
+// restart), seeded directly the way old executeRetrieve did.
+function seedLegacyCarrier(session: ReturnType<typeof getSession>, ref: string): void {
+    session.pendingRetrievals.push({ ref, tokens: 2100, chars: 63000, queuedAt: Date.now(), ccr: true, injection: { id: `acp_retrieved_${ref}`, role: "user", contentType: "text", text: "legacy queued frame" } });
+    session.metadata.ccrUndelivered = [{ ref, tokens: 2100, chars: 63000 }];
+}
+
 test("#1343 W1 restart: reload reconciles acked-but-undelivered ledger entries (counted + correctable)", () => {
     const { session, ref } = seedCCR();
-    executeRetrieve({ ref }, session);
-    assert.equal(session.stats.retrieveHits, 1);
-    session.pendingRetrievals = []; // process restart: carrier resets, durable ledger survives
+    // Legacy pre-v2 state across a restart: the durable ledger survived, the
+    // in-memory carrier did not (v2 delivery is the tool result itself).
+    session.metadata.ccrUndelivered = [{ ref, tokens: 2100, chars: 63000 }];
     // Production ordering: persist's load arms ccrReconcilePending, then
     // getSession() clears `restored` BEFORE prepare runs the reconcile — so
     // the flag must fire even with restored === false (#1343 review).
@@ -298,7 +499,7 @@ test("#1343 W1 restart: reload reconciles acked-but-undelivered ledger entries (
 
 test("#1343 W1b restart: a re-retrieved ref with a live carrier is left for normal delivery", () => {
     const { session, ref } = seedCCR();
-    executeRetrieve({ ref }, session);
+    seedLegacyCarrier(session, ref); // a live legacy carrier at upgrade time
     session.ccrReconcilePending = true;
     session.restored = false;
     reconcileReloadedRetrievals(session);
@@ -308,7 +509,7 @@ test("#1343 W1b restart: a re-retrieved ref with a live carrier is left for norm
 
 test("#1343 W2 post-drain failure: snapshot keeps items until drop; failure is dropped-and-logged (never vanishes)", () => {
     const { session, ref } = seedCCR();
-    executeRetrieve({ ref }, session);
+    seedLegacyCarrier(session, ref);
     const attached = snapshotPendingRetrievals(session);
     assert.equal(attached.length, 1);
     assert.equal(session.pendingRetrievals.length, 1, "snapshot does not remove");
@@ -323,7 +524,7 @@ test("#1343 W2 post-drain failure: snapshot keeps items until drop; failure is d
 
 test("#1343 W3 disarm: pending deliveries terminate observably; no stale flush after re-arm", () => {
     const { session, ref } = seedCCR();
-    executeRetrieve({ ref }, session);
+    seedLegacyCarrier(session, ref);
     assert.equal(session.pendingRetrievals.length, 1);
     storeEffectiveCcr(session, undefined);
     assert.equal(session.pendingRetrievals.length, 0, "carrier terminated");
@@ -336,7 +537,7 @@ test("#1343 W3 disarm: pending deliveries terminate observably; no stale flush a
 
 test("#1343 W4 TTL: an old queued retrieval expires loudly; range-restore riders are exempt", () => {
     const { session, ref } = seedCCR();
-    executeRetrieve({ ref }, session);
+    seedLegacyCarrier(session, ref);
     session.pendingRetrievals[0]!.queuedAt = Date.now() - 11 * 60 * 1000;
     session.pendingRetrievals.push({ ref: "range_b0_1-2", tokens: 0, chars: 10, queuedAt: Date.now() - 99 * 60 * 1000, ccr: false, injection: { id: "acp_range_x", role: "system", contentType: "text", text: "restored" } });
     pruneExpiredRetrievals(session);
@@ -357,24 +558,27 @@ test("#1343 two-riders: commit counts only CCR; range-restore riders are removed
     assert.equal(session.pendingRetrievals.length, 0, "both carriers removed at outcome");
 });
 
-test("#1343 proxy lane: drain commits the hit (delivered) and preserves ack/injection pair integrity", () => {
+test("#1343 proxy lane: drain still settles legacy carriers (delivered); a v2 retrieve settles inline", () => {
     const { session, ref } = seedCCR();
-    const ack = executeRetrieve({ ref }, session);
-    assert.match(ack, new RegExp(`retrieved ${ref}: [\\d,]+ tok`));
+    seedLegacyCarrier(session, ref);
     const injections = drainPendingRetrievals(session);
-    assert.equal(injections.length, 1);
+    assert.equal(injections.length, 1, "legacy carrier drains on the proxy lane");
     assert.equal(injections[0]!.id, `acp_retrieved_${ref}`);
-    assert.ok(injections[0]!.text.includes(BIG_TEXT.slice(0, 80)));
     assert.equal(session.stats.retrieveDelivered, 1, "proxy drain commits as delivered");
     assert.equal(session.stats.retrieveDropped, 0);
     assert.equal(drainPendingRetrievals(session).length, 0);
+    // v2: a fresh retrieve is delivered by the tool result alone — no drain needed
+    const out = executeRetrieve({ ref }, session).text;
+    assert.ok(out.includes(BIG_TEXT.slice(0, 80)), "v2 tool result carries the original");
+    assert.equal(session.stats.retrieveDelivered, 2, "inline retrieve counts as delivered immediately");
+    assert.equal(session.pendingRetrievals.length, 0, "v2 retrieve queues nothing");
 });
 
 // ---- [#1457] corrective-note lifecycle: snapshot → attach → commit-on-2xx ----
 
 test("#1457 drop buffers an id'd persistent note; snapshot renders without consuming", () => {
     const { session, ref } = seedCCR();
-    executeRetrieve({ ref }, session);
+    seedLegacyCarrier(session, ref);
     const attached = snapshotPendingRetrievals(session);
     assert.equal(attached.length, 1);
     dropRetrievals(session, attached.map((i) => i.ref), "upstream network failure");
@@ -399,7 +603,7 @@ test("#1457 drop buffers an id'd persistent note; snapshot renders without consu
 
 test("#1457 failed request keeps the note pending; next success delivers it exactly once", () => {
     const { session, ref } = seedCCR();
-    executeRetrieve({ ref }, session);
+    seedLegacyCarrier(session, ref);
     dropRetrievals(session, snapshotPendingRetrievals(session).map((i) => i.ref), "upstream HTTP 503");
 
     // Request A attaches the note but upstream rejects → NO commit.
@@ -424,13 +628,13 @@ test("#1457 concurrency: committing a stale snapshot cannot remove notes created
     assert.notEqual(ref2, ref, "two distinct oversized results ⇒ two distinct refs");
 
     // Loss event A → note A; request A snapshots it while still in flight…
-    executeRetrieve({ ref }, session);
+    seedLegacyCarrier(session, ref);
     dropRetrievals(session, [ref], "upstream network failure");
     const stale = snapshotRetrievalNotes(session);
     assert.equal(stale.length, 1);
     // …and loss event B lands before request A settles.
-    executeRetrieve({ ref: ref2 }, session);
-    dropRetrievals(session, [ref2], "upstream HTTP 500");
+    seedLegacyCarrier(session, ref2!);
+    dropRetrievals(session, [ref2!], "upstream HTTP 500");
     const current = snapshotRetrievalNotes(session);
     assert.equal(current.length, 2);
     assert.notEqual(current[1]!.id, stale[0]!.id);
@@ -450,7 +654,7 @@ test("#1457 cap: the note buffer is bounded; oldest evicted first", () => {
     const filler: Array<Record<string, unknown>> = [];
     for (let i = 0; i < 64; i++) filler.push({ refs: [`m999${String(i).padStart(2, "0")}`], reason: "legacy filler" });
     session.metadata.ccrDropNotes = filler;
-    executeRetrieve({ ref }, session);
+    seedLegacyCarrier(session, ref);
     dropRetrievals(session, snapshotPendingRetrievals(session).map((i) => i.ref), "upstream HTTP 500");
     const notes = session.metadata.ccrDropNotes as Array<{ refs: string[] }>;
     assert.equal(notes.length, 64, "buffer stays bounded at the cap");
@@ -478,7 +682,7 @@ test("#1457 notes survive a restart (metadata round-trip through the session env
         storeEffectiveCcr(session, { enabled: true, minToolTokens: 50 });
         adoptContentStore(session, turnWith(ccrConfig()).contentStore);
         const ref = Object.keys(session.contentStore!.byRef)[0]!;
-        executeRetrieve({ ref }, session);
+        seedLegacyCarrier(session, ref);
         dropRetrievals(session, snapshotPendingRetrievals(session).map((i) => i.ref), "upstream network failure");
         const before = snapshotRetrievalNotes(session);
         assert.equal(before.length, 1);

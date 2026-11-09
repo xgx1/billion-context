@@ -9,12 +9,18 @@ import {
     type Config as KernelConfig,
     type CoreMessage,
     type MessageContentStore,
+    type RetrievalExport,
 } from "acp-kernel";
 import { randomUUID } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { log as loggerLog } from "./logger.js";
+import { stateDir } from "./paths.js";
 import { getStore } from "./persist.js";
 import type { CompressSettings } from "./config.js";
+import { ccrRetrievalTtlMs as knobCcrRetrievalTtlMs } from "./knobs.js";
 import type { PendingRetrieval, Session } from "./session.js";
+import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 
 export type CcrSettings = NonNullable<CompressSettings["ccr"]>;
 
@@ -52,6 +58,27 @@ export function ccrEnabled(session: Session | undefined): boolean {
     return effectiveCcr(session)?.enabled === true;
 }
 
+// #3400: per-request stamp of the acp_read_original_image TOOL registration gate.
+// The rescale PASS itself runs on every lane (governed by the BILI_IMAGE_RESCALE
+// knob); only the manifest registration and the annotation's invocation entry
+// follow this stamp — codex/plugin lanes get size-only notes.
+const EFFECTIVE_IMAGE_RESCALE_KEY = "effectiveImageRescale";
+
+/** Stamp whether acp_read_original_image may be registered for this session's
+ *  lane (per-request; mirrors the storeEffectiveCcr site). */
+export function storeEffectiveImageRescale(session: Session, armed: boolean | undefined): void {
+    // Absent == not armed (imageRescaleToolArmed reads === true). Writing only the
+    // armed state keeps non-armed lanes' metadata byte-identical to pre-#3400
+    // (storage-render digests pin that shape).
+    if (armed === true) session.metadata[EFFECTIVE_IMAGE_RESCALE_KEY] = true;
+    else delete session.metadata[EFFECTIVE_IMAGE_RESCALE_KEY];
+}
+
+/** Read back the #3400 tool-registration stamp. */
+export function imageRescaleToolArmed(session: Session | undefined): boolean {
+    return session?.metadata[EFFECTIVE_IMAGE_RESCALE_KEY] === true;
+}
+
 /** Model-facing retrieve tool name for this session: the config `ccr.toolName`
  *  override when set, else the kernel default. */
 export function retrieveToolName(session: Session | undefined): string {
@@ -86,10 +113,18 @@ export function ccrPluginWireOk(protocol: string): boolean {
 
 /** Lazily materialize the session's kernel content-store envelope: loaded
  *  from the session's content-store.json on first touch, fresh when the file
- *  is absent (or corrupt — degraded to retrieve misses, never a crash). */
+ *  is absent; corrupt originals are refused under bounded startup (#2803)
+ *  and degrade to a warned fresh store for legacy direct callers. */
 export function contentStoreOf(session: Session): MessageContentStore {
     if (!session.contentStore) {
-        session.contentStore = getStore().loadContentStore(session) ?? createContentStore();
+        // #2960 ③: unified-first. In full mode the index row's ccr mirror is
+        // at least as fresh as the sidecar (the sidecar saves payload-first
+        // in the same persist cycle that ingests the row), and it survives a
+        // lost/deleted sidecar. Legacy/shadow modes and rollback keep the
+        // file path unchanged.
+        session.contentStore = getStore().unifiedCcrFor(session.id)
+            ?? getStore().loadContentStore(session)
+            ?? createContentStore();
     }
     return session.contentStore;
 }
@@ -99,9 +134,24 @@ export function contentStoreOf(session: Session): MessageContentStore {
  *  only when new entries appeared, so a no-growth turn costs nothing. */
 export function adoptContentStore(session: Session, store: MessageContentStore): void {
     const prev = session.contentStore;
-    const added = prev
-        ? Object.entries(store.byRef).filter(([ref]) => !(ref in prev.byRef))
-        : Object.entries(store.byRef);
+    // #4788 phase-2 dropped prev can be a lazy re-materialize proxy whose disk
+    // proof vanished after the drop (envelope lost/corrupted). Touching it
+    // throws by design (#2674 payload-first discipline) — but nothing READABLE
+    // lived in that proxy (its loader already failed), so an unrecoverable
+    // prev degrades to "no prior refs" instead of aborting the turn: the
+    // incoming store stays authoritative and the session survives to its next
+    // save instead of hard-erroring on every subsequent touch.
+    let prevRefs: Set<string> | null = null;
+    if (prev) {
+        try {
+            prevRefs = new Set(Object.keys(prev.byRef));
+        } catch (err) {
+            loggerLog("warn", `[ccr] lazy content store for ${session.id} could not be re-materialized during adopt (${String(err instanceof Error ? err.message : err)}) — proceeding with the incoming store as the full set`);
+        }
+    }
+    const added = !prev || prevRefs === null
+        ? Object.entries(store.byRef)
+        : Object.entries(store.byRef).filter(([ref]) => !prevRefs!.has(ref));
     session.contentStore = store;
     if (added.length === 0) return;
     let saved = 0;
@@ -140,33 +190,60 @@ export function cloneStoreForRefs(store: MessageContentStore, refs: Iterable<str
 }
 
 /** Execute a retrieve-tool call against the kernel store: resolve the ref,
- *  count hit/miss, and queue the full-text injection for the re-request path
- *  (request-only, same channel as nudges — never persisted, structurally
- *  excluded from refs). Returns the deterministic ack that rides as the tool
- *  result on every wire. A hallucinated ref costs one tool call by design. */
-export function executeRetrieve(args: Record<string, unknown>, session: Session): string {
+ *  count hit/miss, and return the framed original IN THE TOOL RESULT ITSELF
+ *  (GHSA jc6g v2: untrusted data rides back at the trust tier it came from,
+ *  never as a host-synthesized system message). Originals at or above the
+ *  inline threshold are exported to <stateDir>/retrieve/<ref>.txt and the
+ *  tool result carries a file pointer the model reads with its file tool.
+ *  A hallucinated ref costs one tool call by design. */
+export function executeRetrieve(args: Record<string, unknown>, session: Session): ProxyToolResult {
     session.stats.retrieveCalls = (session.stats.retrieveCalls ?? 0) + 1;
     const rawRef = args.ref;
     const ref = typeof rawRef === "string" ? rawRef.trim() : "";
     if (!ref) {
         session.stats.retrieveMisses = (session.stats.retrieveMisses ?? 0) + 1;
-        return `[${retrieveToolName(session)} FAILED: ref (an mNNNNN id) is required]`;
+        return toolFail(`[${retrieveToolName(session)} FAILED: ref (an mNNNNN id) is required]`);
     }
-    const result = applyRetrieve({ store: contentStoreOf(session), ref });
+    const result = applyRetrieve({ store: contentStoreOf(session), ref, exportDir: retrievalExportDir() });
     if (!result.ok) {
         session.stats.retrieveMisses = (session.stats.retrieveMisses ?? 0) + 1;
         loggerLog("info", `[ccr] retrieve ${ref}: miss (${result.reason})`);
-        return result.ackText;
+        return toolFail(result.toolResultText);
     }
     session.stats.retrieveHits = (session.stats.retrieveHits ?? 0) + 1;
     session.state = noteRetrieval(session.state);
-    // [#1343] Queue with durable bookkeeping: the ack above is committed NOW,
-    // but the full text only reaches the model on a later upstream request.
-    // The ledger tracks it until delivered or dropped (never silently lost).
-    queueRetrieval(session, { ref, tokens: result.entry.tokens, chars: result.entry.chars, injection: result.injection });
     recordRetrieveHit(session, ref);
-    loggerLog("info", `[ccr] retrieve ${ref} (${result.entry.tokens} tok, ${result.entry.chars} chars)`);
-    return result.ackText;
+    if (result.export !== undefined && !writeRetrievalExport(result.export)) {
+        // The pointer names a file we could not write — degrade to a bounded
+        // head preview instead of handing the model a dead path.
+        return toolFail(`[${retrieveToolName(session)} FAILED: could not write ${result.export.path} — head preview follows]\n${result.entry.head}`);
+    }
+    // Delivery is the tool result itself (the #1343 queued-injection
+    // lifecycle is retired for CCR): the hit is delivered the moment this
+    // returns, so it counts as delivered now — nothing left to queue.
+    session.stats.retrieveDelivered = (session.stats.retrieveDelivered ?? 0) + 1;
+    loggerLog("info", `[ccr] retrieve ${ref} (${result.entry.tokens} tok, ${result.entry.chars} chars${result.export ? `, exported ${result.export.path}` : ""})`);
+    return toolOk(result.toolResultText);
+}
+
+/** Host side of the kernel RetrievalExport effect: exports land under
+ *  <stateDir>/retrieve/<ref>.txt with 0600 (folded conversation content is
+ *  not world-readable on multi-user hosts), parents created on demand.
+ *  Content-addressed by ref, so a repeated retrieve rewrites identical
+ *  bytes (idempotent; the kernel already deduped by content). */
+function retrievalExportDir(): string {
+    return join(stateDir(), "retrieve");
+}
+
+function writeRetrievalExport(exported: RetrievalExport): boolean {
+    try {
+        mkdirSync(dirname(exported.path), { recursive: true });
+        writeFileSync(exported.path, exported.text, { encoding: "utf8", mode: 0o600 });
+        return true;
+    } catch (e) {
+        loggerLog("warn", `[ccr] retrieve export write failed (${exported.path}): ${String(e)}`);
+        return false;
+    }
 }
 
 // [#1343] Delivery lifecycle for queued retrievals. The ack is committed the
@@ -185,9 +262,8 @@ type UndeliveredEntry = { ref: string; tokens: number; chars: number };
 // same-session requests can't clobber each other's commits. Pre-#1457
 // persisted notes carry no id — readers normalize them to "" so they ride
 // the same path and clear on the first confirmed delivery.
-export type DropNote = { id: string; refs: string[]; reason: string; createdAt: number };
+type DropNote = { id: string; refs: string[]; reason: string; createdAt: number };
 const MAX_DROP_NOTES = 64;
-const DEFAULT_RETRIEVAL_TTL_MS = 10 * 60 * 1000;
 
 function readLedger(session: Session): UndeliveredEntry[] {
     const v = session.metadata.ccrUndelivered;
@@ -202,10 +278,7 @@ function carrierOf(session: Session): PendingRetrieval[] {
 }
 
 function retrievalTtlMs(): number {
-    const raw = process.env.BILI_CCR_RETRIEVAL_TTL_MS;
-    if (raw === undefined || raw === "") return DEFAULT_RETRIEVAL_TTL_MS;
-    const n = Number(raw);
-    return Number.isFinite(n) && n >= 0 ? n : DEFAULT_RETRIEVAL_TTL_MS;
+    return knobCcrRetrievalTtlMs();
 }
 
 function bufferDropNote(session: Session, refs: string[], reason: string): void {
@@ -219,19 +292,6 @@ function bufferDropNote(session: Session, refs: string[], reason: string): void 
         loggerLog("warn", `[ccr] corrective note buffer full (${MAX_DROP_NOTES}) — evicting oldest (${evicted?.refs.join(", ") ?? "?"}: ${evicted?.reason ?? "?"})`);
     }
     session.metadata.ccrDropNotes = arr;
-}
-
-/** Queue a hit for later delivery: add the ephemeral injection carrier plus a
- *  durable ledger entry (deduped by ref — a ref is never reused, kernel
- *  contract). Returns nothing; the ack is produced by executeRetrieve. */
-export function queueRetrieval(session: Session, r: Omit<PendingRetrieval, "queuedAt">): void {
-    const carrier = session.pendingRetrievals ?? (session.pendingRetrievals = []);
-    if (carrier.some((p) => p.ref === r.ref)) return;
-    carrier.push({ ...r, queuedAt: Date.now(), ccr: true });
-    let ledger = readLedger(session);
-    if (!ledger.some((e) => e.ref === r.ref)) {
-        session.metadata.ccrUndelivered = [...ledger, { ref: r.ref, tokens: r.tokens, chars: r.chars }];
-    }
 }
 
 /** Snapshot the currently-queued items WITHOUT removing them. Plugin-lane

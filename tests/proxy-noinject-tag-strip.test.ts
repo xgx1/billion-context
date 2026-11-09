@@ -1,14 +1,17 @@
 import assert from "node:assert";
 import http from "node:http";
 import { once } from "node:events";
+import type { AddressInfo } from "node:net";
 import test from "node:test";
 
 process.env.NODE_ENV = "test";
 
 import { defaultConfig } from "acp-kernel";
-import { startServer, type ProxyOptions } from "../src/server.ts";
+import { startServer } from "../src/server.ts";
+import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
+import { activeThrottleHolds, _resetUpstreamThrottleForTest } from "../src/upstream-throttle.ts";
 
 // Render-tag pieces are assembled from hex escapes so no literal tag sequence
 // appears in this file's source.
@@ -21,6 +24,7 @@ const CLOSE_MARK = `${LT}/acp${GT}`;
 interface Harness {
     proxyPort: number;
     upstreamPort: number;
+    hits(): number;
     close(): Promise<void>;
 }
 
@@ -32,12 +36,18 @@ function openaiChunk(data: unknown): string {
     return `data: ${JSON.stringify(data)}\n\n`;
 }
 
-async function startHarness(compress: { injectTool: boolean; injectNudge: boolean }, scripts: string[][], json: boolean): Promise<Harness> {
+async function startHarness(
+    compress: { injectTool: boolean; injectNudge: boolean },
+    scripts: string[][],
+    json: boolean,
+    statuses: number[] = [],
+): Promise<Harness> {
     let call = 0;
     const upstream = http.createServer((req, res) => {
         req.on("data", () => {});
         req.on("end", () => {
-            res.writeHead(200, { "content-type": json ? "application/json" : "text/event-stream" });
+            const status = statuses[call] ?? 200;
+            res.writeHead(status, { "content-type": status === 429 ? "application/json" : json ? "application/json" : "text/event-stream" });
             const script = scripts[Math.min(call, scripts.length - 1)]!;
             call += 1;
             for (const line of script) res.write(line);
@@ -47,7 +57,7 @@ async function startHarness(compress: { injectTool: boolean; injectNudge: boolea
     upstream.listen(0, "127.0.0.1");
     return (async () => {
         await once(upstream, "listening");
-        const upstreamPort = upstream.address().port;
+        const upstreamPort = (upstream.address() as AddressInfo).port;
         _setStoreForTest(new SessionStore({ enabled: false }));
         setRegistryForTest({});
         const proxy = await startServer({
@@ -64,17 +74,27 @@ async function startHarness(compress: { injectTool: boolean; injectNudge: boolea
             debug: false,
             passthrough: false,
             autoUpdate: false,
+            compat: { roles: {} },
+            streamErrorShape: "protocol",
+            passthroughSource: null,
+            autoRestartOnUpdate: false,
+            updateTag: "latest",
+            advisoryCheck: false,
+            releaseNotesCheck: false,
             mitm: { enabled: false, domains: [] },
         } as ProxyOptions);
         await once(proxy, "listening");
-        const proxyPort = proxy.address().port;
+        const proxyPort = (proxy.address() as AddressInfo).port;
         return {
             proxyPort,
             upstreamPort,
+            hits: () => call,
             close: async () => {
                 proxy.close();
+                proxy.closeIdleConnections?.();
                 await once(proxy, "close");
                 upstream.close();
+                upstream.closeIdleConnections?.();
                 await once(upstream, "close");
             },
         };
@@ -132,7 +152,7 @@ function cleanOpenAiContent(raw: string): string {
 }
 
 test("#460: non-injected anthropic SSE — echoed render tags stripped, prose intact", async () => {
-    const h = await startHarness({ injectTool: false, injectNudge: false }, [tagEchoAnthropicScript()]);
+    const h = await startHarness({ injectTool: false, injectNudge: false }, [tagEchoAnthropicScript()], false);
     try {
         const resp = await fetch(`http://127.0.0.1:${h.proxyPort}/bili/http://127.0.0.1:${h.upstreamPort}/v1/messages`, {
             method: "POST",
@@ -141,7 +161,7 @@ test("#460: non-injected anthropic SSE — echoed render tags stripped, prose in
         });
         assert.equal(resp.status, 200);
         let raw = "";
-        for await (const chunk of resp.body) raw += Buffer.from(chunk).toString("utf8");
+        for await (const chunk of resp.body!) raw += Buffer.from(chunk).toString("utf8");
         assert.equal(raw.includes(OPEN_MARK), false, "client stream leaked a render open tag");
         assert.equal(raw.includes(CLOSE_MARK), false, "client stream leaked a render close tag");
         assert.ok(cleanAnthropicText(raw).endsWith("好的，总结如下 另外 5 « 6 成立完毕"), `unexpected client text: ${JSON.stringify(cleanAnthropicText(raw))}`);
@@ -161,7 +181,7 @@ test("#460: non-injected anthropic SSE without tags — byte-identical passthrou
         anthropicSse("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 2 } }),
         anthropicSse("message_stop", { type: "message_stop" }),
     ];
-    const h = await startHarness({ injectTool: false, injectNudge: false }, [script]);
+    const h = await startHarness({ injectTool: false, injectNudge: false }, [script], false);
     try {
         const resp = await fetch(`http://127.0.0.1:${h.proxyPort}/bili/http://127.0.0.1:${h.upstreamPort}/v1/messages`, {
             method: "POST",
@@ -170,7 +190,7 @@ test("#460: non-injected anthropic SSE without tags — byte-identical passthrou
         });
         assert.equal(resp.status, 200);
         let raw = "";
-        for await (const chunk of resp.body) raw += Buffer.from(chunk).toString("utf8");
+        for await (const chunk of resp.body!) raw += Buffer.from(chunk).toString("utf8");
         assert.equal(raw, script.join(""), "tag-free stream must pass through byte-identical");
     } finally {
         await h.close();
@@ -178,7 +198,7 @@ test("#460: non-injected anthropic SSE without tags — byte-identical passthrou
 });
 
 test("#460: openai title-gen (max_tokens<=200) SSE — echoed render tags stripped, [DONE] intact", async () => {
-    const h = await startHarness({ injectTool: true, injectNudge: true }, [tagEchoOpenAiScript()]);
+    const h = await startHarness({ injectTool: true, injectNudge: true }, [tagEchoOpenAiScript()], false);
     try {
         const resp = await fetch(`http://127.0.0.1:${h.proxyPort}/bili/http://127.0.0.1:${h.upstreamPort}/v1/chat/completions`, {
             method: "POST",
@@ -187,7 +207,7 @@ test("#460: openai title-gen (max_tokens<=200) SSE — echoed render tags stripp
         });
         assert.equal(resp.status, 200);
         let raw = "";
-        for await (const chunk of resp.body) raw += Buffer.from(chunk).toString("utf8");
+        for await (const chunk of resp.body!) raw += Buffer.from(chunk).toString("utf8");
         assert.equal(raw.includes(OPEN_MARK), false, "client stream leaked a render open tag");
         assert.equal(raw.includes(CLOSE_MARK), false, "client stream leaked a render close tag");
         assert.equal(cleanOpenAiContent(raw), "title: summary ok", `unexpected content: ${JSON.stringify(cleanOpenAiContent(raw))}`);
@@ -250,7 +270,7 @@ function cleanResponsesScript(): string[] {
 }
 
 test("#460 residual: native Responses compaction (resetAfterSuccess) SSE — echoed render tags stripped, response.completed intact", async () => {
-    const h = await startHarness({ injectTool: true, injectNudge: true }, [tagEchoResponsesScript()]);
+    const h = await startHarness({ injectTool: true, injectNudge: true }, [tagEchoResponsesScript()], false);
     try {
         const resp = await fetch(`http://127.0.0.1:${h.proxyPort}/bili/http://127.0.0.1:${h.upstreamPort}/v1/responses`, {
             method: "POST",
@@ -259,7 +279,7 @@ test("#460 residual: native Responses compaction (resetAfterSuccess) SSE — ech
         });
         assert.equal(resp.status, 200, "native compact request must still forward to upstream");
         let raw = "";
-        for await (const chunk of resp.body) raw += Buffer.from(chunk).toString("utf8");
+        for await (const chunk of resp.body!) raw += Buffer.from(chunk).toString("utf8");
         assert.equal(raw.includes(OPEN_MARK), false, "client stream leaked a render open tag");
         assert.equal(raw.includes(CLOSE_MARK), false, "client stream leaked a render close tag");
         assert.equal(cleanResponsesDeltaText(raw), "压缩前 后 5 « 6 成立", `unexpected client text: ${JSON.stringify(cleanResponsesDeltaText(raw))}`);
@@ -270,7 +290,7 @@ test("#460 residual: native Responses compaction (resetAfterSuccess) SSE — ech
 });
 
 test("#460 residual: tag-free Responses compaction SSE — byte-identical passthrough", async () => {
-    const h = await startHarness({ injectTool: true, injectNudge: true }, [cleanResponsesScript()]);
+    const h = await startHarness({ injectTool: true, injectNudge: true }, [cleanResponsesScript()], false);
     try {
         const resp = await fetch(`http://127.0.0.1:${h.proxyPort}/bili/http://127.0.0.1:${h.upstreamPort}/v1/responses`, {
             method: "POST",
@@ -279,7 +299,7 @@ test("#460 residual: tag-free Responses compaction SSE — byte-identical passth
         });
         assert.equal(resp.status, 200);
         let raw = "";
-        for await (const chunk of resp.body) raw += Buffer.from(chunk).toString("utf8");
+        for await (const chunk of resp.body!) raw += Buffer.from(chunk).toString("utf8");
         assert.equal(raw, cleanResponsesScript().join(""), "tag-free compact stream must pass through byte-identical");
     } finally {
         await h.close();
@@ -298,7 +318,7 @@ test("#460 residual: non-injected NON-STREAMING openai JSON — echoed render ta
         });
         assert.equal(resp.status, 200);
         let bodyText = "";
-        for await (const chunk of resp.body) bodyText += Buffer.from(chunk).toString("utf8");
+        for await (const chunk of resp.body!) bodyText += Buffer.from(chunk).toString("utf8");
         try {
             const parsed = JSON.parse(bodyText) as { choices?: Array<{ message?: { content?: string } }> };
             assert.equal(parsed.choices?.[0]?.message?.content, "title: summary ok", `unexpected content: ${JSON.stringify(bodyText)}`);
@@ -324,7 +344,7 @@ test("#460 residual: non-injected NON-STREAMING responses JSON — echoed render
         });
         assert.equal(resp.status, 200);
         let bodyText = "";
-        for await (const chunk of resp.body) bodyText += Buffer.from(chunk).toString("utf8");
+        for await (const chunk of resp.body!) bodyText += Buffer.from(chunk).toString("utf8");
         assert.equal(bodyText.includes(OPEN_MARK), false, "client body leaked a render open tag");
         let text: string | undefined;
         try {
@@ -348,7 +368,7 @@ test("#460 residual: tag-free NON-STREAMING JSON — byte-identical passthrough"
         });
         assert.equal(resp.status, 200);
         let bodyText = "";
-        for await (const chunk of resp.body) bodyText += Buffer.from(chunk).toString("utf8");
+        for await (const chunk of resp.body!) bodyText += Buffer.from(chunk).toString("utf8");
         assert.equal(bodyText, JSON.stringify(completion), "tag-free JSON body must pass through byte-identical");
     } finally {
         await h.close();
@@ -368,7 +388,7 @@ function tagEchoOpenAiSplitScript(): string[] {
 }
 
 test("#468: openai SSE with the render OPEN tag split across chunks — stripped, not echoed", async () => {
-    const h = await startHarness({ injectTool: false, injectNudge: false }, [tagEchoOpenAiSplitScript()]);
+    const h = await startHarness({ injectTool: false, injectNudge: false }, [tagEchoOpenAiSplitScript()], false);
     try {
         const resp = await fetch(`http://127.0.0.1:${h.proxyPort}/bili/http://127.0.0.1:${h.upstreamPort}/v1/chat/completions`, {
             method: "POST",
@@ -377,7 +397,7 @@ test("#468: openai SSE with the render OPEN tag split across chunks — stripped
         });
         assert.equal(resp.status, 200);
         let raw = "";
-        for await (const chunk of resp.body) raw += Buffer.from(chunk).toString("utf8");
+        for await (const chunk of resp.body!) raw += Buffer.from(chunk).toString("utf8");
         assert.equal(raw.includes(OPEN_MARK), false, "client stream leaked a render open tag");
         assert.equal(raw.includes(CLOSE_MARK), false, "client stream leaked a render close tag");
         assert.equal(cleanOpenAiContent(raw), "title: summary ok", `unexpected content: ${JSON.stringify(cleanOpenAiContent(raw))}`);
@@ -406,12 +426,142 @@ test("#475 G3: fake-completion buffering + streaming request answered with JSON 
         });
         assert.equal(resp.status, 200);
         let bodyText = "";
-        for await (const chunk of resp.body) bodyText += Buffer.from(chunk).toString("utf8");
+        for await (const chunk of resp.body!) bodyText += Buffer.from(chunk).toString("utf8");
         const parsed = JSON.parse(bodyText) as { choices?: Array<{ message?: { content?: string } }> };
         assert.equal(parsed.choices?.[0]?.message?.content, "title: summary ok", `unexpected body: ${JSON.stringify(bodyText)}`);
         assert.equal(bodyText.includes(OPEN_MARK), false, "client body leaked a render open tag");
     } finally {
         delete process.env.BILI_FAKE_COMPLETION_RETRIES;
         await h.close();
+    }
+});
+test("#4204 side-lane continuation 429 remains scoped to its request model", async () => {
+    const previousThrottle = {
+        BILI_THROTTLE_429: process.env.BILI_THROTTLE_429,
+        BILI_THROTTLE_429_MAX_CONSECUTIVE: process.env.BILI_THROTTLE_429_MAX_CONSECUTIVE,
+        BILI_THROTTLE_429_BASE_DELAY_MS: process.env.BILI_THROTTLE_429_BASE_DELAY_MS,
+        BILI_THROTTLE_429_MAX_DELAY_MS: process.env.BILI_THROTTLE_429_MAX_DELAY_MS,
+    };
+    process.env.BILI_THROTTLE_429 = "1";
+    process.env.BILI_THROTTLE_429_MAX_CONSECUTIVE = "5";
+    process.env.BILI_THROTTLE_429_BASE_DELAY_MS = "1000";
+    process.env.BILI_THROTTLE_429_MAX_DELAY_MS = "8000";
+    _resetUpstreamThrottleForTest();
+
+    const modelError = JSON.stringify({
+        error: { code: "keyring_model_temporarily_unavailable", model: "model-a", message: "model unavailable" },
+    });
+    const modelATagOnlyTurn = [
+        openaiChunk({ id: "chatcmpl_side_a", object: "chat.completion.chunk", model: "model-a", choices: [{ index: 0, delta: { role: "assistant" } }] }),
+        openaiChunk({ id: "chatcmpl_side_a", object: "chat.completion.chunk", model: "model-a", choices: [{ index: 0, delta: { content: TAG("m00009") } }] }),
+        openaiChunk({ id: "chatcmpl_side_a", object: "chat.completion.chunk", model: "model-a", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }),
+        "data: [DONE]\n\n",
+    ];
+    const healthyModelB = [
+        openaiChunk({ id: "chatcmpl_ok", object: "chat.completion.chunk", model: "model-b", choices: [{ index: 0, delta: { role: "assistant", content: "ok" } }] }),
+        openaiChunk({ id: "chatcmpl_ok", object: "chat.completion.chunk", model: "model-b", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }),
+        "data: [DONE]\n\n",
+    ];
+    const h = await startHarness(
+        { injectTool: false, injectNudge: false },
+        [modelATagOnlyTurn, [modelError], healthyModelB],
+        false,
+        [200, 429, 200],
+    );
+    try {
+        const side = await fetch(`http://127.0.0.1:${h.proxyPort}/bili/http://127.0.0.1:${h.upstreamPort}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-acp-session": "side-throttle-model", authorization: "Bearer same-key" },
+            body: JSON.stringify({ model: "model-a", max_tokens: 100, stream: true, messages: [{ role: "user", content: "title?" }] }),
+        });
+        assert.equal(side.status, 200);
+        await side.text();
+        assert.equal(h.hits(), 2, "the empty side turn performs exactly one continuation refetch");
+        assert.equal(activeThrottleHolds().length, 1);
+        assert.equal(activeThrottleHolds()[0].model, "model-a", "the continuation's exact KeyRing marker scopes the hold");
+
+        const otherModel = await fetch(`http://127.0.0.1:${h.proxyPort}/bili/http://127.0.0.1:${h.upstreamPort}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-acp-session": "side-throttle-other", authorization: "Bearer same-key" },
+            body: JSON.stringify({ model: "model-b", max_tokens: 1024, stream: true, messages: [{ role: "user", content: "answer?" }] }),
+        });
+        assert.equal(otherModel.status, 200, "the side retry must not widen its model-local hold to the shared credential");
+        await otherModel.text();
+        assert.equal(h.hits(), 3, "model B reaches the upstream instead of being locally blocked");
+        assert.equal(activeThrottleHolds().length, 1);
+        assert.equal(activeThrottleHolds()[0].model, "model-a", "model B success does not clear model A's hold");
+    } finally {
+        _resetUpstreamThrottleForTest();
+        await h.close();
+        for (const [key, value] of Object.entries(previousThrottle)) {
+            if (value === undefined) delete process.env[key];
+            else process.env[key] = value;
+        }
+    }
+});
+
+test("#4204 Google side-lane stream keeps its path model through continuation throttling", async () => {
+    const previousThrottle = {
+        BILI_THROTTLE_429: process.env.BILI_THROTTLE_429,
+        BILI_THROTTLE_429_MAX_CONSECUTIVE: process.env.BILI_THROTTLE_429_MAX_CONSECUTIVE,
+        BILI_THROTTLE_429_BASE_DELAY_MS: process.env.BILI_THROTTLE_429_BASE_DELAY_MS,
+        BILI_THROTTLE_429_MAX_DELAY_MS: process.env.BILI_THROTTLE_429_MAX_DELAY_MS,
+    };
+    process.env.BILI_THROTTLE_429 = "1";
+    process.env.BILI_THROTTLE_429_MAX_CONSECUTIVE = "5";
+    process.env.BILI_THROTTLE_429_BASE_DELAY_MS = "1000";
+    process.env.BILI_THROTTLE_429_MAX_DELAY_MS = "8000";
+    _resetUpstreamThrottleForTest();
+    const modelError = JSON.stringify({
+        error: { code: "keyring_model_temporarily_unavailable", model: "path-side-a", message: "model unavailable" },
+    });
+    const googleTagOnlyTurn = [
+        `data: ${JSON.stringify({
+            modelVersion: "path-side-a",
+            candidates: [{ index: 0, content: { role: "model", parts: [{ text: TAG("m00009") }] }, finishReason: "STOP" }],
+        })}\n\n`,
+    ];
+    const googleHealthyTurn = [
+        `data: ${JSON.stringify({
+            modelVersion: "path-side-b",
+            candidates: [{ index: 0, content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" }],
+        })}\n\n`,
+    ];
+    const h = await startHarness(
+        { injectTool: false, injectNudge: false },
+        [googleTagOnlyTurn, [modelError], googleHealthyTurn],
+        false,
+        [200, 429, 200],
+    );
+    try {
+        const first = await fetch(`http://127.0.0.1:${h.proxyPort}/bili/http://127.0.0.1:${h.upstreamPort}/v1beta/models/path-side-a:streamGenerateContent?alt=sse`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-acp-session": "google-side-a", authorization: "Bearer google-side-key" },
+            body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "title?" }] }], generationConfig: { maxOutputTokens: 64 } }),
+        });
+        assert.equal(first.status, 200);
+        const firstText = await first.text();
+        assert.equal(firstText.includes(OPEN_MARK), false, "path-streamed side response still takes the render-tag strip pipe");
+        assert.equal(h.hits(), 2, "the tag-only side stream issues one continuation refetch");
+        assert.equal(activeThrottleHolds().length, 1);
+        assert.equal(activeThrottleHolds()[0].model, "path-side-a", "the continuation 429 uses the Gemini URL model");
+
+        const second = await fetch(`http://127.0.0.1:${h.proxyPort}/bili/http://127.0.0.1:${h.upstreamPort}/v1beta/models/path-side-b:streamGenerateContent?alt=sse`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-acp-session": "google-side-b", authorization: "Bearer google-side-key" },
+            body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "answer?" }] }], generationConfig: { maxOutputTokens: 64 } }),
+        });
+        assert.equal(second.status, 200, "the model-A continuation hold does not block another model on the same credential");
+        await second.text();
+        assert.equal(h.hits(), 3);
+        assert.equal(activeThrottleHolds().length, 1);
+        assert.equal(activeThrottleHolds()[0].model, "path-side-a");
+    } finally {
+        _resetUpstreamThrottleForTest();
+        await h.close();
+        for (const [key, value] of Object.entries(previousThrottle)) {
+            if (value === undefined) delete process.env[key];
+            else process.env[key] = value;
+        }
     }
 });

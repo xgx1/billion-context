@@ -119,6 +119,7 @@ type OracleEntry = {
   toolName: string | null;
   lastUser: string;
   lastUserRef: string | null;
+  title?: boolean;
 };
 
 function readOracle(reqLog: string): OracleEntry[] {
@@ -343,7 +344,11 @@ async function stopProxiesGracefully(ctx: Ctx): Promise<void> {
       }
     }
   }
-  await new Promise((r) => setTimeout(r, 500));
+  // Wait for actual EXIT, not a blind sleep: the product drains keep-alives
+  // BEFORE flushing sessions on SIGTERM (SHUTDOWN_DRAIN_GRACE_MS = 10s
+  // backstop), so a fixed short read can land pre-flush and flake
+  // ("proxy must persist the session", #4599). Exit ⇒ flush completed.
+  await awaitProxyExit(ctx, 20_000);
 }
 
 /** Wait (bounded) for the parent-watched proxy to exit so the next run starts
@@ -500,6 +505,48 @@ function sessionFiles(ctx: Ctx): { file: string; parsed: SessionFile }[] {
   return out;
 }
 
+/** Whether one persisted session file carries at least one compressed block. */
+function hasPersistedBlocks(s: { parsed: SessionFile }): boolean {
+  const blocks = s.parsed.payload?.state?.blocks;
+  return (
+    blocks !== undefined &&
+    blocks !== null &&
+    Object.keys(blocks as Record<string, unknown>).length >= 1
+  );
+}
+
+/**
+ * #3269: bounded wait for the fold's blocks to land on disk. Per-turn saves
+ * are debounced (~500ms) and the client exits before that window elapses, so
+ * the final state lands during the proxy's graceful-shutdown flush — whose
+ * duration is unbounded under CI load (signal delivery, connection drain,
+ * fsync). A fixed post-SIGTERM sleep raced exactly this (same commit
+ * red→green on rerun). Poll for the on-disk postcondition instead; proxy
+ * death alone is NOT success — a crashed proxy dies unflushed and must fail
+ * loudly with diagnostics.
+ */
+async function waitForPersistedBlocks(ctx: Ctx, timeoutMs: number): Promise<void> {
+  const started = Date.now();
+  for (;;) {
+    const sessions = sessionFiles(ctx);
+    if (sessions.some(hasPersistedBlocks)) return;
+    if (Date.now() - started > timeoutMs) {
+      const livePids = instanceRecords(ctx)
+        .map((rec) => rec.pid)
+        .filter((pid): pid is number => typeof pid === "number" && pid > 0 && pidAlive(pid));
+      assert.fail(
+        `no persisted session carried compressed blocks after ${timeoutMs}ms ` +
+          `(got ${sessions.length} session file(s), live proxy pids: [${livePids.join(",")}])\n` +
+          `sessions:\n${
+            sessions.map((s) => `${path.basename(s.file)}: ${JSON.stringify(s.parsed).slice(0, 240)}`).join("\n") || "(none)"
+          }\n` +
+          `bili.log tail:\n${biliLog(ctx).split("\n").slice(-30).join("\n") || "(empty)"}`,
+      );
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
 test(
   "preflight: opencode binary + built dist + fake upstream (E2E_CHECK)",
   { skip: skipReason },
@@ -622,13 +669,35 @@ if (checkOnly) {
       const rows1 = readOracle(ctx.reqLog);
       const conv = rows1.find((o) => o.conv)?.conv ?? null;
       assert.ok(conv !== null && /^ses_/.test(conv), "run one must establish a session");
-      const fillerRow = rows1.find((o) => o.lastUser.includes("filler line 0"));
+      // #1699: skip the v2 title side-channel row — it re-sends the same
+      // filler text to the title model, and after intent-based routing it
+      // arrives VERBATIM (no ref tags, no tools); whichever of the two lands
+      // first in the reqLog is a race, so filter on the title marker.
+      const fillerRow = rows1.find((o) => o.lastUser.includes("filler line 0") && !o.title);
       assert.ok(fillerRow, "filler prompt must reach the upstream (oracle)");
       const targetRef = fillerRow.lastUserRef;
       assert.ok(
         targetRef !== null && /^m\d{5}$/.test(targetRef),
         `filler message must carry its ACP ref tag, got ${targetRef} (row: ${JSON.stringify(fillerRow).slice(0, 200)})`,
       );
+      // #1699 pin: any title rows present must be verbatim side-channel
+      // traffic — no kernel ref tags and no injected ACP tools — while the
+      // main turn above carries its ref. v1 title calls carry neither the
+      // v2 agent header nor max_tokens, so they were never side-classified
+      // (pre-existing v1 behavior, unchanged by this PR); gate on v2.
+      if ((info.major ?? 0) >= 2) {
+        for (const t of rows1.filter((o) => o.title)) {
+        assert.equal(
+          t.lastUserRef,
+          null,
+          `title side-channel must route verbatim (no ref tags), got ${t.lastUserRef}`,
+        );
+        assert.ok(
+          !t.tools.includes("compress"),
+          `title side-channel must not receive injected tools, got ${JSON.stringify(t.tools)}`,
+        );
+        }
+      }
 
       await awaitProxyExit(ctx);
 
@@ -701,15 +770,10 @@ if (checkOnly) {
       );
 
       await stopProxiesGracefully(ctx);
-      const sessions = sessionFiles(ctx);
-      const withBlocks = sessions.filter((s) => {
-        const blocks = s.parsed.payload?.state?.blocks;
-        return blocks !== undefined && blocks !== null && Object.keys(blocks as Record<string, unknown>).length >= 1;
-      });
-      assert.ok(
-        withBlocks.length >= 1,
-        `at least one persisted session must carry compressed blocks (got ${sessions.length} sessions)`,
-      );
+      // The fold's blocks land on disk during the proxy's graceful-shutdown
+      // flush; wait for that postcondition instead of assuming a fixed sleep
+      // (#3269: same commit red→green on rerun).
+      await waitForPersistedBlocks(ctx, 20_000);
     },
   );
 
